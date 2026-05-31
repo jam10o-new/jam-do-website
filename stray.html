@@ -15,7 +15,7 @@
         input[type="text"] { background: #000; color: #0f0; border: 1px solid #0f0; padding: 5px; width: 300px; }
         .bookmarklet-box { border: 2px dashed #f0f; padding: 15px; text-align: center; margin-top: 10px; }
         #bookmarklet-link { color: #f0f; font-size: 1.2em; text-decoration: underline; cursor: grab; }
-        #toast { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); z-index: 99999; background: #222; color: #0f0; border: 1px solid #0f0; padding: 12px 24px; font-family: monospace; opacity: 0; transition: opacity 0.3s; pointer-events: none; }
+        #toast { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); z-index: 99999; background: #222; color: #0f0; border: 1px solid #0f0; padding: 12px 24px; font-family: monospace; opacity: 0; transition: opacity 0.3s; pointer-events: none; max-width: 80vw; text-align: center; white-space: normal; word-break: break-word; }
         #toast.show { opacity: 1; }
         .story-link { display: block; color: #0ff; text-decoration: none; padding: 4px 8px; margin: 2px 0; border: 1px solid #333; }
         .story-link:hover { background: #333; color: #f0f; border-color: #f0f; }
@@ -761,8 +761,18 @@
                 if (!state.activeStory || !state.stories[state.activeStory]) return null;
                 const urls = state.stories[state.activeStory].urls;
                 const idx = urls.indexOf(currentUrl);
-                if (type === 'next' && idx < urls.length - 1) return urls[idx + 1];
-                if (type === 'prev' && idx > 0) return urls[idx - 1];
+                if (idx === -1) return null;
+                const seenUrls = state.history.map(h => h.url);
+                const step = type === 'next' ? 1 : -1;
+                for (let i = idx + step; i >= 0 && i < urls.length; i += step) {
+                    if (!seenUrls.includes(urls[i])) return urls[i];
+                }
+                // All seen — wrap to first unseen (or first of story)
+                for (let i = 0; i < urls.length; i++) {
+                    if (!seenUrls.includes(urls[i])) return urls[i];
+                }
+                // Truly all seen
+                return type === 'next' ? urls[0] : urls[urls.length - 1];
             }
             if (type === 'jump') {
                 // Find highest rated story that contains unseen URLs
