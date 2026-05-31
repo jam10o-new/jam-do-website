@@ -1,0 +1,794 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Stray Persistence</title>
+    <style>
+        body { font-family: monospace; background: #111; color: #0f0; padding: 20px; }
+        .container { max-width: 800px; margin: 0 auto; border: 1px solid #0f0; padding: 20px; }
+        h1 { text-align: center; color: #f0f; }
+        .section { margin-bottom: 20px; border-top: 1px solid #333; padding-top: 10px; }
+        textarea { width: 100%; height: 100px; background: #000; color: #0f0; border: 1px solid #0f0; }
+        button { background: #0f0; color: #000; border: none; padding: 10px 20px; cursor: pointer; font-weight: bold; }
+        button:hover { background: #f0f; color: #fff; }
+        input[type="text"] { background: #000; color: #0f0; border: 1px solid #0f0; padding: 5px; width: 300px; }
+        .bookmarklet-box { border: 2px dashed #f0f; padding: 15px; text-align: center; margin-top: 10px; }
+        #bookmarklet-link { color: #f0f; font-size: 1.2em; text-decoration: underline; cursor: grab; }
+        #toast { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); z-index: 99999; background: #222; color: #0f0; border: 1px solid #0f0; padding: 12px 24px; font-family: monospace; opacity: 0; transition: opacity 0.3s; pointer-events: none; }
+        #toast.show { opacity: 1; }
+        .story-link { display: block; color: #0ff; text-decoration: none; padding: 4px 8px; margin: 2px 0; border: 1px solid #333; }
+        .story-link:hover { background: #333; color: #f0f; border-color: #f0f; }
+        .story-urls { font-size: 0.8em; color: #666; margin-left: 16px; }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>STRAY</h1>
+
+        <div class="section" style="border: 1px solid #f0f; padding: 15px; margin-bottom: 20px; line-height: 1.4;">
+            <p><strong>What is Stray?</strong> A distributed, algorithmic-free social bookmarking engine. It's a human-curated "web traffic engine" designed for wandering (or "straying") through the web along paths forged by others.</p>
+            <p><strong>How it works:</strong> The STRAY bookmarklet lives on your browser's bookmark bar. When clicked, it injects a small UI into any page you visit (this may look slightly different on different pages, that is normal). That UI communicates with <em>this</em> page (your Persistence Layer) to save your stories, labels, and ratings in your local storage. Your data never leaves your control unless you choose to share it.</p>
+            <p><strong>Extend the Weave:</strong>
+                <ul style="margin-left: 20px;">
+                    <li><strong>Dynamic Feeds:</strong> Host a <code>stray.json</code> file on your server that updates dynamically (via a cron job, a scraper, or a database) and point your friends to it.</li>
+                    <li><strong>Custom Persistence:</strong> This <code>stray.html</code> is just a template. You can rewrite the JavaScript here to sync with a private API, a decentralized database, or a local server-side script to keep your stories in sync across all your devices in realtime.</li>
+                    <li><strong>Human Webrings:</strong> Add your <code>stray.html</code> URL to your friends' "Sync Targets" to merge your trust networks and discover content through their eyes.</li>
+                </ul>
+            </p>
+        </div>
+
+        <div id="stray-persistence">
+            <div class="section">
+                <h2>Stories ({storyCount})</h2>
+                <p><em>Labels link to the first page in each story. Click to stray.</em></p>
+                <div id="story-list" style="max-height: 300px; overflow-y: auto;"></div>
+            </div>
+            <div class="section">
+                <h2>Recent History</h2>
+                <div id="history-list" style="max-height: 200px; overflow-y: auto; font-size: 0.8em;"></div>
+            </div>
+        </div>
+
+        <div class="section">
+            <h2>1. Identity</h2>
+            <p>Display Name: <input type="text" id="display-name" placeholder="your suggested name..." style="width:200px;"> <button id="save-display-name">Save</button></p>
+            <p style="font-size:0.8em; color:#666;">Your persistence URL is your identity: <code id="self-url"></code><br>
+            This URL is used as the submitter for stories you create. When you sync with others, their persistence URLs identify them. Display names are local labels only — they help you remember who's who. Cryptographic keypairs for verifiable identity are planned.</p>
+        </div>
+
+        <div class="section">
+            <h2>2. Bookmarklet</h2>
+            <p>Configure your persistence URL (this page):</p>
+            <input type="text" id="persistence-url" placeholder="https://yourdomain.com/stray.html">
+            <button id="generate-btn">Generate Links</button>
+            <div class="bookmarklet-box" id="bookmarklet-container" style="display:none;">
+                <p>Drag these to your bookmarks bar:</p>
+                <div style="display:flex; flex-direction:column; gap:10px; align-items:center;">
+                    <a id="bookmarklet-link-full" style="color: #f0f; font-size: 1.2em; text-decoration: underline; cursor: grab;" href="#">STRAY (Full UI)</a>
+                    <a id="bookmarklet-link-next" style="color: #0f0; font-size: 1.1em; text-decoration: underline; cursor: grab;" href="#">STRAY > (Next Page Only)</a>
+                    <a id="bookmarklet-link-jump" style="color: #0ff; font-size: 1.1em; text-decoration: underline; cursor: grab;" href="#">STRAY >> (Next Story Only)</a>
+                </div>
+            </div>
+        </div>
+
+        <div class="section">
+            <h2>3. Synchronization</h2>
+            <p>Sync Targets (URLs to other stray.html or JSON feeds):</p>
+            <textarea id="sync-targets-input" placeholder="one URL per line"></textarea>
+            <button id="save-sync-btn">Save Targets</button>
+            <button id="fetch-sync-btn">Fetch Data</button>
+        </div>
+
+        <div class="section">
+            <h2>4. Data Management</h2>
+            <button id="export-btn">Export Local Data (JSON)</button>
+            <button id="import-btn">Import Data (Paste JSON)</button>
+            <div id="import-area" style="display:none; margin-top:10px;">
+                <textarea id="import-json" placeholder="Paste JSON here..."></textarea>
+                <button id="confirm-import-btn">Confirm Import</button>
+            </div>
+        </div>
+    </div>
+
+    <div id="toast"></div>
+
+    <script id="stray-bookmarklet-template" type="text/plain">
+    (function() {
+    const STRAY_VERSION = '1.1';
+    const PERSISTENCE_URL = '{{PERSISTENCE_URL}}';
+    const MODE = '{{MODE}}'; 
+    let LABELS_ON_PAGE = [];
+    let FREQUENT_LABELS = [];
+    let IS_FALLBACK = false;
+
+    const iframe = document.createElement('iframe');
+    iframe.id = 'stray-storage';
+    iframe.src = PERSISTENCE_URL;
+    iframe.style.display = 'none';
+    document.body.appendChild(iframe);
+
+    const send = (action, data) => {
+        if (IS_FALLBACK) {
+            const params = new URLSearchParams({ action, ...data, origin_url: window.location.href });
+            window.location.href = PERSISTENCE_URL + '?' + params.toString();
+            return;
+        }
+        iframe.contentWindow.postMessage({ action, ...data }, PERSISTENCE_URL);
+    };
+    window.addEventListener('message', (e) => {
+        if (e.origin !== new URL(PERSISTENCE_URL).origin) return;
+        const { action, key, value } = e.data;
+        if (action === 'stray-data') {
+            if (key === 'pong') {
+                clearTimeout(fallbackTimer);
+                if (MODE !== 'full') send('stray-action', { type: MODE === 'next' ? 'next' : 'jump', url: window.location.href });
+            }
+            if (key === 'labels_on_page') LABELS_ON_PAGE = value;
+            if (key === 'frequent_labels') FREQUENT_LABELS = value;
+            if (key === 'redirect' && value) window.location.href = value;
+            if (key === 'status') {
+                status.innerText = value;
+                status.style.color = '#0f0';
+                if (MODE !== 'full' && !IS_FALLBACK) return;
+            }
+            if (MODE === 'full') handleData(key, value);
+        }
+    });
+
+    const fallbackTimer = setTimeout(() => {
+        IS_FALLBACK = true;
+        if (MODE !== 'full') send('stray-action', { type: MODE === 'next' ? 'next' : 'jump', url: window.location.href });
+    }, 1000);
+
+    if (MODE !== 'full') return;
+
+    if (document.getElementById('stray-ui')) {
+        document.getElementById('stray-ui').style.display = 
+            document.getElementById('stray-ui').style.display === 'none' ? 'flex' : 'none';
+        return;
+    }
+
+    const ui = document.createElement('div');
+    ui.id = 'stray-ui';
+    ui.style = 'position:fixed; bottom:20px; right:20px; z-index:999999; background:#111; color:#0f0; border:1px solid #0f0; border-radius:10px; padding:10px; display:flex; flex-direction:column; gap:10px; font-family:monospace; box-shadow:0 0 10px #0f0; max-width: 300px;';
+
+    const row = document.createElement('div');
+    row.style = 'display:flex; gap:10px; align-items:center;';
+    ui.appendChild(row);
+
+    const panel = document.createElement('div');
+    panel.id = 'stray-panel';
+    panel.style = 'display:none; border-top:1px solid #333; padding-top:10px; flex-direction:column; gap:5px;';
+    ui.appendChild(panel);
+
+    const controls = [
+        { id: 'stray-prev', label: '<', title: 'Previous' },
+        { id: 'stray-next', label: '>', title: 'Next' },
+        { id: 'stray-jump', label: '>>', title: 'Stray' },
+        { id: 'stray-up', label: '+', title: 'Upvote' },
+        { id: 'stray-down', label: '-', title: 'Downvote' },
+        { id: 'stray-label', label: '🏷', title: 'Labels' },
+        { id: 'stray-sync', label: '🔗', title: 'Sync' }
+    ];
+
+    controls.forEach(c => {
+        const btn = document.createElement('button');
+        btn.innerText = c.label;
+        btn.title = c.title;
+        btn.style = 'background:#222; color:#0f0; border:1px solid #0f0; cursor:pointer; padding:5px 10px; border-radius:5px;';
+        btn.onmouseover = () => btn.style.background = '#f0f';
+        btn.onmouseout = () => btn.style.background = '#222';
+        btn.onclick = () => handleButtonClick(c.id);
+        row.appendChild(btn);
+    });
+
+    const status = document.createElement('span');
+    status.id = 'stray-status';
+    status.style = 'font-size:10px; margin-left:5px;';
+    status.innerText = 'ready';
+    row.appendChild(status);
+
+    document.body.appendChild(ui);
+
+    function showPanel(content) {
+        panel.innerHTML = '';
+        panel.appendChild(content);
+        panel.style.display = 'flex';
+    }
+
+    function hidePanel() {
+        panel.style.display = 'none';
+    }
+
+    function handleButtonClick(id) {
+        hidePanel();
+        if (id === 'stray-next') send('stray-action', { type: 'next' });
+        if (id === 'stray-prev') send('stray-action', { type: 'prev' });
+        if (id === 'stray-jump') send('stray-action', { type: 'jump' });
+        if (id === 'stray-up') startVote(1);
+        if (id === 'stray-down') startVote(-1);
+        if (id === 'stray-label') showLabelMenu();
+        if (id === 'stray-sync') handleSync();
+    }
+
+    function startVote(val) {
+        if (LABELS_ON_PAGE.length === 0) {
+            showAddLabelPanel(val);
+        } else {
+            const div = document.createElement('div');
+            div.innerText = `${val > 0 ? 'Upvote' : 'Downvote'} which label?`;
+            LABELS_ON_PAGE.forEach(l => {
+                const b = document.createElement('button');
+                b.innerText = l;
+                b.style = 'margin:2px; background:#333; color:#0f0; border:1px solid #0f0; cursor:pointer;';
+                b.onclick = () => { send('stray-action', { type: 'rate', label: l, value: val }); hidePanel(); };
+                div.appendChild(b);
+            });
+            showPanel(div);
+        }
+    }
+
+    function showAddLabelPanel(initialScore = 0) {
+        const div = document.createElement('div');
+        div.innerText = 'Add Label:';
+        const input = document.createElement('input');
+        input.type = 'text';
+        input.style = 'background:#000; color:#0f0; border:1px solid #0f0; width:90%;';
+        input.placeholder = 'type or select...';
+        div.appendChild(input);
+
+        const freqDiv = document.createElement('div');
+        FREQUENT_LABELS.forEach(l => {
+            const b = document.createElement('button');
+            b.innerText = l;
+            b.style = 'margin:2px; font-size:10px; background:#222; color:#0f0; border:1px solid #444; cursor:pointer;';
+            b.onclick = () => input.value = l;
+            freqDiv.appendChild(b);
+        });
+        div.appendChild(freqDiv);
+
+        const saveBtn = document.createElement('button');
+        saveBtn.innerText = 'Save';
+        saveBtn.style = 'background:#0f0; color:#000; font-weight:bold; margin-top:5px;';
+        saveBtn.onclick = () => {
+            if (input.value) {
+                send('stray-action', { type: 'add-label', label: input.value });
+                if (initialScore !== 0) send('stray-action', { type: 'rate', label: input.value, value: initialScore });
+                hidePanel();
+            }
+        };
+        div.appendChild(saveBtn);
+        showPanel(div);
+        input.focus();
+    }
+
+    function showLabelMenu() {
+        const div = document.createElement('div');
+        const actions = [
+            { t: 'Add New', c: () => showAddLabelPanel() },
+            { t: 'Remove Label', c: () => showRemoveMenu() },
+            { t: 'Score Label', c: () => showScoreMenu() }
+        ];
+        actions.forEach(a => {
+            const b = document.createElement('button');
+            b.innerText = a.t;
+            b.style = 'background:#222; color:#0f0; border:1px solid #0f0; margin-bottom:2px; cursor:pointer;';
+            b.onclick = a.c;
+            div.appendChild(b);
+        });
+        showPanel(div);
+    }
+
+    function showRemoveMenu() {
+        if (LABELS_ON_PAGE.length === 0) {
+            status.innerText = 'no labels to remove';
+            setTimeout(() => { status.innerText = 'ready'; }, 2000);
+            return;
+        }
+        const div = document.createElement('div');
+        div.innerText = 'Remove which?';
+        LABELS_ON_PAGE.forEach(l => {
+            const b = document.createElement('button');
+            b.innerText = l;
+            b.style = 'margin:2px; background:#333; color:#f00; border:1px solid #f00; cursor:pointer;';
+            b.onclick = () => { send('stray-action', { type: 'remove-label', label: l }); hidePanel(); };
+            div.appendChild(b);
+        });
+        showPanel(div);
+    }
+
+    function showScoreMenu() {
+        const div = document.createElement('div');
+        div.innerText = 'Score a Label:';
+        const sel = document.createElement('select');
+        sel.style = 'background:#000; color:#0f0; border:1px solid #0f0; width:100%;';
+        [...new Set([...LABELS_ON_PAGE, ...FREQUENT_LABELS])].forEach(l => {
+            const opt = document.createElement('option');
+            opt.value = l; opt.innerText = l;
+            sel.appendChild(opt);
+        });
+        div.appendChild(sel);
+
+        const scoreDiv = document.createElement('div');
+        [-5, -1, 1, 5].forEach(v => {
+            const b = document.createElement('button');
+            b.innerText = (v > 0 ? '+' : '') + v;
+            b.style = 'margin:2px; background:#222; color:#0f0; border:1px solid #0f0; cursor:pointer;';
+            b.onclick = () => { send('stray-action', { type: 'score-label', label: sel.value, value: v }); hidePanel(); };
+            scoreDiv.appendChild(b);
+        });
+        div.appendChild(scoreDiv);
+        showPanel(div);
+    }
+
+    function handleSync() {
+        if (document.getElementById('stray-persistence') || document.querySelector('[id*="stray"]') || document.getElementById('inkwell-persistence')) {
+            send('stray-action', { type: 'add-sync', url: window.location.href });
+            status.innerText = 'synced!';
+            status.style.color = '#0f0';
+        } else {
+            status.innerText = 'no persistence found';
+            status.style.color = '#f00';
+        }
+        setTimeout(() => { status.innerText = 'ready'; status.style.color = '#0f0'; }, 2000);
+    }
+
+    function handleData(key, value) {
+        if (key === 'blacklist_alert' && value === true) {
+            status.innerText = 'BLACKLISTED';
+            status.style.color = '#f00';
+            ui.style.borderColor = '#f00';
+        }
+    }
+
+    iframe.onload = () => send('stray-init', { url: window.location.href });
+    })();
+    </script>
+    <script>
+        // Persistence Layer Logic
+        function persistenceUrl() {
+            // Canonical URL of this persistence layer — used as submitter identity
+            return window.location.origin + window.location.pathname;
+        }
+
+        const HARDCODED_STORIES = {
+            stories: {
+                "personal-sites": {
+                    urls: [
+                        "https://solar.lowtechmagazine.com/",
+                        "https://wiby.me/",
+                        "https://neocities.org/browse",
+                        "https://tilde.club/",
+                        "https://gopher.floodgap.com/",
+                        "https://marginalia-search.com/"
+                    ],
+                    submitters: ["__self__"]
+                },
+                "indieweb": {
+                    urls: [
+                        "https://indieweb.org/",
+                        "https://micro.blog/",
+                        "https://indieweb.org/POSSE",
+                        "https://indieweb.org/webmention"
+                    ],
+                    submitters: ["__self__"]
+                },
+                "weird-web": {
+                    urls: [
+                        "https://theuselessweb.com/",
+                        "https://clickthatbutton.com/",
+                        "https://hackertyper.net/",
+                        "https://pointerpointer.com/",
+                        "https://eelslap.com/"
+                    ],
+                    submitters: ["__self__"]
+                },
+                "tools": {
+                    urls: [
+                        "https://caniuse.com/",
+                        "https://explainshell.com/",
+                        "https://crontab.guru/",
+                        "https://regex101.com/"
+                    ],
+                    submitters: ["__self__"]
+                },
+                "creativity": {
+                    urls: [
+                        "https://www.drawaurora.com/",
+                        "https://shaderpark.com/",
+                        "https://orllewin.github.io/beads/",
+                        "https://tixy.land/",
+                        "https://musicforprogramming.net/"
+                    ],
+                    submitters: ["__self__"]
+                }
+            }
+        };
+
+        const DEFAULT_STATE = {
+            // Identity: local display name (suggested to peers), keypair for cryptographic identity (future)
+            displayName: '',
+            keypair: null,  // stub: { publicKey: "...", privateKey: "..." }
+            userRatings: {},   // "sourceUrl:label" -> int (trust in a source for a given label)
+            labelRatings: {},  // "label" -> int (personal interest in a category)
+            stories: {},       // "label" -> { urls: [], submitters: [sourceUrl, ...] }
+            syncTargets: [],
+            history: [],
+            activeStory: null
+        };
+
+        let state = JSON.parse(localStorage.getItem('stray_state')) || DEFAULT_STATE;
+
+        function save() {
+            localStorage.setItem('stray_state', JSON.stringify(state));
+            renderPersistence();
+        }
+
+        function toast(msg) {
+            const el = document.getElementById('toast');
+            el.textContent = msg;
+            el.classList.add('show');
+            clearTimeout(el._timeout);
+            el._timeout = setTimeout(() => el.classList.remove('show'), 3000);
+        }
+
+        function renderPersistence() {
+            // Story count
+            const storyCount = Object.keys(state.stories).length;
+            const labelEl = document.querySelector('#stray-persistence h2');
+            if (labelEl) labelEl.textContent = `Stories (${storyCount})`;
+
+            // Story list
+            const storyList = document.getElementById('story-list');
+            if (storyList) {
+                storyList.innerHTML = '';
+                if (storyCount === 0) {
+                    storyList.innerHTML = '<p style="color:#666;">No stories yet. Use the bookmarklet to add labels to pages you visit, or sync with other users.</p>';
+                } else {
+                    const sorted = Object.entries(state.stories)
+                        .sort(([,a],[,b]) => b.urls.length - a.urls.length);
+                    sorted.forEach(([label, story]) => {
+                        const link = document.createElement('a');
+                        link.className = 'story-link';
+                        link.href = story.urls[0];
+                        link.textContent = `${label} (${story.urls.length} urls)`;
+                        link.target = '_blank';
+                        const urlList = document.createElement('div');
+                        urlList.className = 'story-urls';
+                        urlList.textContent = story.urls.slice(0, 3).map(u => {
+                            try { return new URL(u).hostname; } catch(e) { return u.slice(0, 40); }
+                        }).join(', ') + (story.urls.length > 3 ? '...' : '');
+                        link.appendChild(urlList);
+                        storyList.appendChild(link);
+                    });
+                }
+            }
+
+            // History list
+            const historyList = document.getElementById('history-list');
+            if (historyList) {
+                const recent = state.history.slice(-10).reverse();
+                historyList.innerHTML = recent.length === 0
+                    ? '<p style="color:#666;">No pages visited yet.</p>'
+                    : recent.map(h => {
+                        let host;
+                        try { host = new URL(h.url).hostname; } catch(e) { host = h.url.slice(0, 50); }
+                        return `<div style="margin:2px 0;"><a href="${h.url}" target="_blank" style="color:#0f0;">${host}</a> <span style="color:#666;">${new Date(h.time).toLocaleTimeString()}</span></div>`;
+                    }).join('');
+            }
+        }
+
+        // Handle Query Parameters (Fallback Mode)
+        window.addEventListener('load', async () => {
+            // Auto-load local stray.json
+            try {
+                const strayJsonUrl = new URL('stray.json', window.location.href).href;
+                const res = await fetch(strayJsonUrl);
+                if (res.ok) {
+                    const data = await res.json();
+                    mergeData(data, strayJsonUrl);
+                    save();
+                    console.log('Auto-loaded stray.json');
+                }
+            } catch (e) {}
+
+            // Hardcoded bootstrap stories if none loaded (__self__ -> persistenceUrl())
+            if (Object.keys(state.stories).length === 0) {
+                mergeData(HARDCODED_STORIES);
+                save();
+            }
+
+            const params = new URLSearchParams(window.location.search);
+            const action = params.get('action');
+            if (action) {
+                const data = Object.fromEntries(params.entries());
+                const url = data.origin_url || data.url;
+                if (url) {
+                    state.history.push({ url, time: Date.now() });
+                    save();
+                    handleStrayAction(data, {
+                        postMessage: (msg, target) => {
+                            if (msg.key === 'redirect') window.location.href = msg.value;
+                            else if (msg.key === 'blacklist_alert') toast('Warning: Blacklisted.');
+                            else {
+                                const msgBox = document.createElement('div');
+                                msgBox.style = 'border: 1px solid #f0f; padding: 10px; margin: 10px;';
+                                msgBox.innerText = `Action ${action} successful. `;
+                                const backLink = document.createElement('a');
+                                backLink.href = url;
+                                backLink.innerText = 'Go Back';
+                                backLink.style.color = '#0f0';
+                                msgBox.appendChild(backLink);
+                                document.body.prepend(msgBox);
+                            }
+                        }
+                    }, '*');
+                }
+            }
+        });
+
+        document.getElementById('self-url').innerText = persistenceUrl();
+        document.getElementById('display-name').value = state.displayName;
+        document.getElementById('save-display-name').onclick = () => {
+            state.displayName = document.getElementById('display-name').value.trim();
+            save();
+            toast('Display name saved.');
+        };
+        document.getElementById('persistence-url').value = window.location.href;
+        document.getElementById('sync-targets-input').value = state.syncTargets.join('\n');
+        renderPersistence();
+
+        // Bookmarklet Generation
+        document.getElementById('generate-btn').onclick = () => {
+            const url = document.getElementById('persistence-url').value;
+            const template = document.getElementById('stray-bookmarklet-template').innerText;
+
+            const generate = (mode, linkId) => {
+                let script = template.replace('{{PERSISTENCE_URL}}', url).replace('{{MODE}}', mode);
+                const encoded = encodeURIComponent(script);
+                document.getElementById(linkId).href = `javascript:${encoded}`;
+            };
+
+            generate('full', 'bookmarklet-link-full');
+            generate('next', 'bookmarklet-link-next');
+            generate('jump', 'bookmarklet-link-jump');
+
+            document.getElementById('bookmarklet-container').style.display = 'block';
+        };
+
+        // Sync Handlers
+        document.getElementById('save-sync-btn').onclick = () => {
+            const targets = document.getElementById('sync-targets-input').value.split('\n').filter(t => t.trim());
+            state.syncTargets = targets;
+            save();
+            toast('Targets saved.');
+        };
+
+        document.getElementById('fetch-sync-btn').onclick = async () => {
+            toast('Fetching sync data...');
+            let fetched = 0;
+            for (const target of state.syncTargets) {
+                // Try target directly, then try target/stray.json
+                const urls = [target, target.endsWith('/') ? target + 'stray.json' : target + '/stray.json'];
+                for (const url of urls) {
+                    try {
+                        const response = await fetch(url);
+                         if (response.ok) {
+                            const data = await response.json();
+                            mergeData(data, url);
+                            fetched++;
+                            console.log('Synced from:', url);
+                            break;
+                        }
+                    } catch (e) {}
+                }
+            }
+            save();
+            toast(`Sync complete. Fetched from ${fetched} sources.`);
+        };
+
+        function mergeData(data, sourceUrl) {
+            if (!data.stories) return;
+            // Normalize submitters: replace "__self__" placeholder, normalize empty submitters
+            const normSource = sourceUrl || persistenceUrl();
+            for (const label in data.stories) {
+                const story = data.stories[label];
+                if (!story.submitters) story.submitters = [];
+                story.submitters = story.submitters.map(s => s === '__self__' ? normSource : s);
+                if (story.submitters.length === 0) story.submitters = [normSource];
+
+                if (!state.stories[label]) {
+                    state.stories[label] = story;
+                } else {
+                    const combined = [...new Set([...state.stories[label].urls, ...story.urls])];
+                    state.stories[label].urls = combined;
+                    state.stories[label].submitters = [...new Set([...state.stories[label].submitters, ...story.submitters])];
+                }
+            }
+        }
+
+        // Data Management
+        document.getElementById('export-btn').onclick = () => {
+            const blob = new Blob([JSON.stringify(state, null, 2)], { type: 'application/json' });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = `stray_data.json`;
+            a.click();
+        };
+
+        document.getElementById('import-btn').onclick = () => {
+            document.getElementById('import-area').style.display = 'block';
+        };
+
+        document.getElementById('confirm-import-btn').onclick = () => {
+            try {
+                const imported = JSON.parse(document.getElementById('import-json').value);
+                state = { ...state, ...imported };
+                save();
+                toast('Import successful!');
+                location.reload();
+            } catch (e) {
+                toast('Invalid JSON.');
+            }
+        };
+
+        // Message Handling for Bookmarklet
+        window.addEventListener('message', (e) => {
+            const { action, type, label, value, url } = e.data;
+            const source = e.source;
+            const origin = e.origin;
+
+            if (action === 'stray-init') {
+                source.postMessage({ action: 'stray-data', key: 'pong', value: true }, origin);
+                checkBlacklist(url, source, origin);
+
+                // Find labels on this page
+                const labelsOnPage = [];
+                for (const l in state.stories) {
+                    if (state.stories[l].urls.includes(url)) labelsOnPage.push(l);
+                }
+                source.postMessage({ action: 'stray-data', key: 'labels_on_page', value: labelsOnPage }, origin);
+
+                // Find frequent labels
+                const freqs = {};
+                for (const l in state.stories) {
+                    freqs[l] = (freqs[l] || 0) + state.stories[l].urls.length;
+                }
+                const sortedLabels = Object.keys(freqs).sort((a,b) => freqs[b] - freqs[a]).slice(0, 5);
+                source.postMessage({ action: 'stray-data', key: 'frequent_labels', value: sortedLabels }, origin);
+
+                // Log visit
+                state.history.push({ url, time: Date.now() });
+                // If current URL is in a story, make it active
+                for (const l in state.stories) {
+                    if (state.stories[l].urls.includes(url)) {
+                        state.activeStory = l;
+                        break;
+                    }
+                }
+                save();
+            }
+            if (action === 'stray-action') {
+                handleStrayAction(e.data, source, origin);
+            }
+        });
+
+        function checkBlacklist(url, source, origin) {
+            const score = calculateScore(url);
+            if (score < 0) {
+                source.postMessage({ action: 'stray-data', key: 'blacklist_alert', value: true }, origin);
+            }
+        }
+
+        function calculateScore(url) {
+            let total = 0;
+            for (const label in state.stories) {
+                if (state.stories[label].urls.includes(url)) {
+                    const lRating = state.labelRatings[label] || 0;
+                    const submitters = state.stories[label].submitters || [];
+                    submitters.forEach(sourceUrl => {
+                        const uRating = state.userRatings[`${sourceUrl}:${label}`] || 1; // Default to 1 for neutral
+                        total += uRating * lRating;
+                    });
+                }
+            }
+            return total;
+        }
+
+        function handleStrayAction(data, source, origin) {
+            console.log('Action:', data.type);
+            const currentUrl = state.history[state.history.length - 1]?.url;
+
+            switch (data.type) {
+                case 'add-label':
+                    if (!state.stories[data.label]) {
+                        state.stories[data.label] = { urls: [], submitters: [persistenceUrl()] };
+                    }
+                    if (!state.stories[data.label].urls.includes(currentUrl)) {
+                        state.stories[data.label].urls.push(currentUrl);
+                    }
+                    state.activeStory = data.label;
+                    save();
+                    break;
+                case 'remove-label':
+                    if (state.stories[data.label]) {
+                        state.stories[data.label].urls = state.stories[data.label].urls.filter(u => u !== currentUrl);
+                    }
+                    save();
+                    break;
+                case 'score-label':
+                    state.labelRatings[data.label] = (state.labelRatings[data.label] || 0) + data.value;
+                    save();
+                    break;
+                case 'rate':
+                    const story = state.stories[data.label];
+                    if (story) {
+                        story.submitters.forEach(sourceUrl => {
+                            const key = `${sourceUrl}:${data.label}`;
+                            state.userRatings[key] = (state.userRatings[key] || 0) + data.value;
+                        });
+                    }
+                    // Also rate the label itself
+                    state.labelRatings[data.label] = (state.labelRatings[data.label] || 0) + data.value;
+                    save();
+                    break;
+                case 'add-sync':
+                    if (!state.syncTargets.includes(data.url)) {
+                        state.syncTargets.push(data.url);
+                        save();
+                    }
+                    break;
+                case 'next':
+                case 'prev':
+                case 'jump':
+                    const nextUrl = findNextUrl(data.type, currentUrl);
+                    if (nextUrl) {
+                        source.postMessage({ action: 'stray-data', key: 'redirect', value: nextUrl }, origin);
+                    } else {
+                        const msg = data.type === 'jump'
+                            ? 'no unseen stories — try rating some pages!'
+                            : (!state.activeStory ? 'no story selected — press >> first' : 'end of story');
+                        source.postMessage({ action: 'stray-data', key: 'status', value: msg }, origin);
+                    }
+                    break;
+            }
+        }
+
+        function findNextUrl(type, currentUrl) {
+            if (type === 'next' || type === 'prev') {
+                if (!state.activeStory || !state.stories[state.activeStory]) return null;
+                const urls = state.stories[state.activeStory].urls;
+                const idx = urls.indexOf(currentUrl);
+                if (type === 'next' && idx < urls.length - 1) return urls[idx + 1];
+                if (type === 'prev' && idx > 0) return urls[idx - 1];
+            }
+            if (type === 'jump') {
+                // Find highest rated story that contains unseen URLs
+                let bestStory = null;
+                let maxScore = -Infinity;
+                const seenUrls = state.history.map(h => h.url);
+
+                for (const label in state.stories) {
+                    const lScore = state.labelRatings[label] || 0;
+                    // >= so stories with equal rating are all candidates
+                    if (lScore >= maxScore) {
+                        const unseen = state.stories[label].urls.filter(u => !seenUrls.includes(u));
+                        if (unseen.length > 0) {
+                            maxScore = lScore;
+                            bestStory = { label, url: unseen[0] };
+                        }
+                    }
+                }
+                if (bestStory) {
+                    state.activeStory = bestStory.label;
+                    save();
+                    return bestStory.url;
+                }
+            }
+            return null;
+        }
+    </script>
+</body>
+</html>

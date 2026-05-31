@@ -1,0 +1,53 @@
+{
+  "stories": {
+    "personal-sites": {
+      "urls": [
+        "https://solar.lowtechmagazine.com/",
+        "https://wiby.me/",
+        "https://neocities.org/browse",
+        "https://tilde.club/",
+        "https://gopher.floodgap.com/",
+        "https://marginalia-search.com/"
+      ],
+      "submitters": ["__self__"]
+    },
+    "indieweb": {
+      "urls": [
+        "https://indieweb.org/",
+        "https://micro.blog/",
+        "https://indieweb.org/POSSE",
+        "https://indieweb.org/webmention"
+      ],
+      "submitters": ["__self__"]
+    },
+    "weird-web": {
+      "urls": [
+        "https://theuselessweb.com/",
+        "https://clickthatbutton.com/",
+        "https://hackertyper.net/",
+        "https://pointerpointer.com/",
+        "https://eelslap.com/"
+      ],
+      "submitters": ["__self__"]
+    },
+    "tools": {
+      "urls": [
+        "https://caniuse.com/",
+        "https://explainshell.com/",
+        "https://crontab.guru/",
+        "https://regex101.com/"
+      ],
+      "submitters": ["__self__"]
+    },
+    "creativity": {
+      "urls": [
+        "https://www.drawaurora.com/",
+        "https://shaderpark.com/",
+        "https://orllewin.github.io/beads/",
+        "https://tixy.land/",
+        "https://musicforprogramming.net/"
+      ],
+      "submitters": ["__self__"]
+    }
+  }
+}

@@ -19,6 +19,8 @@ Personal blogs need to come back, obviously. Weird websites that aren't meant to
 
 Yes I know theboredbutton exists. Yes I know reddit is still a thing (but not really, its enshittification started a while back and now it's unusable because you can't seriously browse it without logging in), yes I know about cloudhiker. I even (started working on) my own thing, built as an updatable bookmarklet. You can find the scraps of it at [Catalyst/Inkwell](https://github.com/ShokuninNetwork/catalyst/tree/main/inkwell) (obviously unmaintained and broken atm). I strongly believe we need a lightweight and portable and p2p traffic router with the "addictability" of stumbleupon, but that is outside the control of any given corporate entity. I'll write something about the ideas behind inkwell someday. I'll get back to it someday. 
 
+**But!** I *did* get back to it — or at least, I started. [**Stray**](/stray) is a self-hostable, algorithmic-free social bookmarking engine that picks up where Inkwell left off. Drop a single HTML file anywhere, drag a bookmarklet to your bar, and you're wandering the web along paths forged by other humans. No server, no algorithm, no sign-up. It's **untested and very much a work in progress**, but if the idea of a decentralized StumbleUpon makes you curious, [take a look](/stray) — and if you like what you see, host your own and join the weave.
+
 
 ### Community discovery and curation > mindless endless unfiltered growth. 
 
