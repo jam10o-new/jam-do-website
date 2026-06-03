@@ -15,7 +15,7 @@
         input[type="text"] { background: #000; color: #0f0; border: 1px solid #0f0; padding: 5px; width: 300px; }
         .bookmarklet-box { border: 2px dashed #f0f; padding: 15px; text-align: center; margin-top: 10px; }
         #bookmarklet-link { color: #f0f; font-size: 1.2em; text-decoration: underline; cursor: grab; }
-        #toast { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); z-index: 99999; background: #222; color: #0f0; border: 1px solid #0f0; padding: 12px 24px; font-family: monospace; opacity: 0; transition: opacity 0.3s; pointer-events: none; max-width: 80vw; text-align: center; white-space: normal; word-break: break-word; }
+        #toast { display: block; width: 100%; text-align: center; background: #222; color: #0f0; border: 1px solid #0f0; padding: 12px 24px; font-family: monospace; opacity: 0; transition: opacity 0.3s; pointer-events: none; margin-bottom: 12px; }
         #toast.show { opacity: 1; }
         .story-link { display: block; color: #0ff; text-decoration: none; padding: 4px 8px; margin: 2px 0; border: 1px solid #333; }
         .story-link:hover { background: #333; color: #f0f; border-color: #f0f; }
@@ -24,6 +24,7 @@
 </head>
 <body>
     <div class="container">
+        <div id="toast"></div>
         <h1>STRAY</h1>
 
         <div class="section" style="border: 1px solid #f0f; padding: 15px; margin-bottom: 20px; line-height: 1.4;">
@@ -90,8 +91,6 @@
             </div>
         </div>
     </div>
-
-    <div id="toast"></div>
 
     <script id="stray-bookmarklet-template" type="text/plain">
     (function() {
@@ -747,9 +746,7 @@
                     if (nextUrl) {
                         source.postMessage({ action: 'stray-data', key: 'redirect', value: nextUrl }, origin);
                     } else {
-                        const msg = data.type === 'jump'
-                            ? 'no unseen stories — try rating some pages!'
-                            : (!state.activeStory ? 'no story selected — press >> first' : 'end of story');
+                        const msg = 'no unseen stories — try rating some pages!';
                         source.postMessage({ action: 'stray-data', key: 'status', value: msg }, origin);
                     }
                     break;
@@ -757,45 +754,69 @@
         }
 
         function findNextUrl(type, currentUrl) {
-            if (type === 'next' || type === 'prev') {
-                if (!state.activeStory || !state.stories[state.activeStory]) return null;
-                const urls = state.stories[state.activeStory].urls;
-                const idx = urls.indexOf(currentUrl);
-                if (idx === -1) return null;
-                const seenUrls = state.history.map(h => h.url);
-                const step = type === 'next' ? 1 : -1;
-                for (let i = idx + step; i >= 0 && i < urls.length; i += step) {
-                    if (!seenUrls.includes(urls[i])) return urls[i];
-                }
-                // All seen — wrap to first unseen (or first of story)
-                for (let i = 0; i < urls.length; i++) {
-                    if (!seenUrls.includes(urls[i])) return urls[i];
-                }
-                // Truly all seen
-                return type === 'next' ? urls[0] : urls[urls.length - 1];
-            }
-            if (type === 'jump') {
-                // Find highest rated story that contains unseen URLs
-                let bestStory = null;
-                let maxScore = -Infinity;
-                const seenUrls = state.history.map(h => h.url);
+            const seenUrls = state.history.map(h => h.url);
 
-                for (const label in state.stories) {
-                    const lScore = state.labelRatings[label] || 0;
-                    // >= so stories with equal rating are all candidates
-                    if (lScore >= maxScore) {
-                        const unseen = state.stories[label].urls.filter(u => !seenUrls.includes(u));
-                        if (unseen.length > 0) {
-                            maxScore = lScore;
-                            bestStory = { label, url: unseen[0] };
+            if (type === 'next' || type === 'prev') {
+                const step = type === 'next' ? 1 : -1;
+
+                // Try current story first, skipping seen URLs
+                if (state.activeStory && state.stories[state.activeStory]) {
+                    const urls = state.stories[state.activeStory].urls;
+                    const idx = urls.indexOf(currentUrl);
+                    if (idx !== -1) {
+                        for (let i = idx + step; i >= 0 && i < urls.length; i += step) {
+                            if (!seenUrls.includes(urls[i])) {
+                                return urls[i];
+                            }
+                        }
+                        // Scan from other direction for unseen
+                        const reverse = step === 1 ? -1 : 1;
+                        let start = idx;
+                        if (reverse === 1 && idx + 1 < urls.length) start = idx + 1;
+                        if (reverse === -1 && idx - 1 >= 0) start = idx - 1;
+                        for (let i = start; i >= 0 && i < urls.length; i += reverse) {
+                            if (!seenUrls.includes(urls[i])) {
+                                return urls[i];
+                            }
                         }
                     }
                 }
-                if (bestStory) {
-                    state.activeStory = bestStory.label;
-                    save();
-                    return bestStory.url;
+
+                // Current story exhausted — find next story with unseen URLs
+                const jumpUrl = findJumpUrl(seenUrls);
+                if (jumpUrl) {
+                    return jumpUrl;
                 }
+                // Nothing unseen anywhere
+                return null;
+            }
+
+            if (type === 'jump') {
+                const jumpUrl = findJumpUrl(seenUrls);
+                return jumpUrl || null;
+            }
+            return null;
+        }
+
+        function findJumpUrl(seenUrls) {
+            // Find highest rated story that contains unseen URLs
+            let bestStory = null;
+            let maxScore = -Infinity;
+
+            for (const label in state.stories) {
+                const lScore = state.labelRatings[label] || 0;
+                if (lScore >= maxScore) {
+                    const unseen = state.stories[label].urls.filter(u => !seenUrls.includes(u));
+                    if (unseen.length > 0) {
+                        maxScore = lScore;
+                        bestStory = { label, url: unseen[0] };
+                    }
+                }
+            }
+            if (bestStory) {
+                state.activeStory = bestStory.label;
+                save();
+                return bestStory.url;
             }
             return null;
         }
