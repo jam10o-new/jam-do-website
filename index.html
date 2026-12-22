@@ -29,7 +29,8 @@
             left: 0;
             width: 100%;
             height: 100%;
-            overflow: auto;
+            overflow-y: scroll;
+            overflow-x: hidden;
         }
 
         #grid-container {
@@ -121,6 +122,87 @@
             margin-bottom: 0.3rem;
         }
 
+        :root {
+            --header-h: 44px;
+        }
+
+        #site-header {
+            position: fixed;
+            top: 0;
+            left: 0;
+            right: 0;
+            height: var(--header-h);
+            z-index: 50;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            padding: 0 22px;
+            background: rgba(245, 240, 232, 0.84);
+            backdrop-filter: blur(12px);
+            -webkit-backdrop-filter: blur(12px);
+            border-bottom: 1px solid rgba(42, 42, 42, 0.08);
+        }
+
+        #site-header .brand {
+            font-size: 0.88rem;
+            font-weight: 500;
+            letter-spacing: 0.04em;
+            color: #2a2a2a;
+            text-decoration: none;
+            transition: opacity 0.18s ease;
+        }
+
+        #site-header .brand:hover {
+            opacity: 0.65;
+        }
+
+        #site-header .nav-game {
+            display: inline-flex;
+            align-items: center;
+            gap: 7px;
+            padding: 4px 11px;
+            border-radius: 999px;
+            font-size: 0.8rem;
+            font-weight: 450;
+            letter-spacing: 0.05em;
+            color: #4a433b;
+            text-decoration: none;
+            border: 1px solid rgba(42, 42, 42, 0.1);
+            background: rgba(255, 254, 248, 0.55);
+            transition: color 0.18s ease, border-color 0.18s ease, background 0.18s ease;
+        }
+
+        #site-header .nav-game .dot {
+            width: 5px;
+            height: 5px;
+            border-radius: 50%;
+            background: #c45c3e;
+            opacity: 0.85;
+            transition: transform 0.18s ease;
+        }
+
+        #site-header .nav-game .arrow {
+            font-size: 0.82rem;
+            line-height: 1;
+            opacity: 0.6;
+            transition: transform 0.18s ease, opacity 0.18s ease;
+        }
+
+        #site-header .nav-game:hover {
+            color: #c45c3e;
+            border-color: rgba(196, 92, 62, 0.35);
+            background: rgba(255, 254, 248, 0.92);
+        }
+
+        #site-header .nav-game:hover .dot {
+            transform: scale(1.2);
+        }
+
+        #site-header .nav-game:hover .arrow {
+            transform: translateX(2px);
+            opacity: 1;
+        }
+
         #loader {
             position: fixed;
             top: 50%;
@@ -149,6 +231,16 @@
     </style>
 </head>
 <body>
+    <header id="site-header">
+        <a href="#top" class="brand" id="brand-link">jam.do</a>
+        <nav aria-label="Primary">
+            <a href="game/" class="nav-game">
+                <span class="dot" aria-hidden="true"></span>
+                <span>synthesis</span>
+                <span class="arrow" aria-hidden="true">&rarr;</span>
+            </a>
+        </nav>
+    </header>
     <div id="loader">loading...</div>
     <div id="debug"></div>
     <div id="viewport">
@@ -163,6 +255,7 @@
             '#f0e8e0', '#e8e0d5', '#ddd5c8', '#ede5d8'
         ];
 
+        const HEADER_HEIGHT = 44;
         const ABSOLUTE_MIN_TILE = 200;
         const ABSOLUTE_MAX_TILE = 600;
         const POST_MIN_WIDTH = 500;
@@ -179,9 +272,11 @@
         
         let posts = [];
         let images = [];
+        let imageDeck = [];
+        let lastDealtSrc = null;
         let renderedTiles = new Map();
         let postsLoaded = 0;
-        let generationY = 0;
+        let generationY = HEADER_HEIGHT;
         let viewportWidth = 0;
         let viewportHeight = 0;
         let dataLoaded = false;
@@ -190,9 +285,28 @@
             return warmPastels[Math.floor(Math.random() * warmPastels.length)];
         }
 
+        function refillImageDeck() {
+            imageDeck = images.slice();
+            for (let i = imageDeck.length - 1; i > 0; i--) {
+                const j = Math.floor(Math.random() * (i + 1));
+                const tmp = imageDeck[i];
+                imageDeck[i] = imageDeck[j];
+                imageDeck[j] = tmp;
+            }
+            if (imageDeck.length > 1 && imageDeck[imageDeck.length - 1].src === lastDealtSrc) {
+                const swapIdx = Math.floor(Math.random() * (imageDeck.length - 1));
+                const tmp = imageDeck[imageDeck.length - 1];
+                imageDeck[imageDeck.length - 1] = imageDeck[swapIdx];
+                imageDeck[swapIdx] = tmp;
+            }
+        }
+
         function getRandomImage() {
             if (images.length === 0) return null;
-            return images[Math.floor(Math.random() * images.length)];
+            if (imageDeck.length === 0) refillImageDeck();
+            const picked = imageDeck.pop();
+            lastDealtSrc = picked.src;
+            return picked;
         }
 
         function getRandomPostWidth() {
@@ -422,11 +536,12 @@
             if (tile.isPost && tile.postIndex < posts.length) {
                 el.innerHTML = posts[tile.postIndex].html;
             } else {
-                const img = getRandomImage();
+                const img = tile.image || (tile.image = getRandomImage());
                 if (img) {
                     const imgEl = document.createElement('img');
                     imgEl.src = img.src;
                     imgEl.alt = img.alt || '';
+                    imgEl.decoding = 'async';
                     el.appendChild(imgEl);
                 } else {
                     el.classList.add('color-fill');
@@ -491,18 +606,24 @@
                 document.getElementById('loader').style.display = 'none';
             }
             
-            // Start generation from top
-            generationY = 0;
+            // Start generation below fixed header
+            generationY = HEADER_HEIGHT;
             postsLoaded = 0;
             
             updateVisibleTiles();
             viewport.addEventListener('scroll', onScroll, { passive: true });
         }
 
+        document.getElementById('brand-link').addEventListener('click', (e) => {
+            e.preventDefault();
+            viewport.scrollTo({ top: 0, behavior: 'smooth' });
+        });
+
         window.addEventListener('resize', () => {
             container.innerHTML = '';
             renderedTiles.clear();
-            generationY = 0;
+            imageDeck = [];
+            generationY = HEADER_HEIGHT;
             postsLoaded = 0;
             viewportWidth = viewport.clientWidth;
             viewportHeight = viewport.clientHeight;

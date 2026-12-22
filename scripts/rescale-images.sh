@@ -30,6 +30,8 @@ for img in "$IMAGES_DIR"/*.{jpg,JPG,jpeg,JPEG}; do
     # Use magick if available, fall back to convert
     if command -v magick &>/dev/null; then
         magick "$img" \
+            -auto-orient \
+            -colorspace sRGB \
             -resize "${MAX_WIDTH}x${MAX_WIDTH}>" \
             -strip \
             -interlace Plane \
@@ -37,6 +39,8 @@ for img in "$IMAGES_DIR"/*.{jpg,JPG,jpeg,JPEG}; do
             "$img"
     else
         convert "$img" \
+            -auto-orient \
+            -colorspace sRGB \
             -resize "${MAX_WIDTH}x${MAX_WIDTH}>" \
             -strip \
             -interlace Plane \

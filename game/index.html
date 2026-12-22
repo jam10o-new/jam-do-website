@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+    <title>Synthesis — jam.do</title>
+    <link rel="stylesheet" href="./style.css?v=5" />
+  </head>
+  <body>
+    <button id="menuButton" class="menu-button" aria-label="Open menu" title="Menu">☰</button>
+    <nav id="menuPanel" class="menu-panel hidden" aria-label="Main menu">
+      <button id="navResume" class="menu-item hidden">Back to battle</button>
+      <button id="navMenu" class="menu-item">New battle</button>
+      <button id="navReplay" class="menu-item">Replays</button>
+      <a href="../" class="menu-item menu-home-link">← jam.do</a>
+    </nav>
+
+    <main>
+      <section id="menu" class="view">
+        <h1 class="game-title">Synthesis</h1>
+        <h2>Choose your archetype</h2>
+        <div id="colours" class="colour-grid"></div>
+        <label class="field">Named fighter
+          <select id="character"></select>
+        </label>
+        <label class="field">Opponent
+          <select id="opponent"></select>
+        </label>
+        <button id="start" class="big">Start battle</button>
+        <p class="note">Auction and full matches are not in the player yet.</p>
+      </section>
+
+      <section id="battle" class="view hidden">
+        <div class="board-wrap">
+          <div class="board-shell" id="battleShell">
+            <canvas id="board"></canvas>
+            <canvas id="boardOverlay" class="overlay"></canvas>
+            <div class="battle-head">
+              <div class="fighter-card" id="fighter0"></div>
+              <div class="clock">tick <span id="clock">0</span></div>
+              <div class="fighter-card" id="fighter1"></div>
+            </div>
+            <button id="resetBattleView" class="corner-control board-reset">Reset view</button>
+            <div class="timeline-wrap">
+              <div id="timelineMarks" class="timeline-marks"></div>
+              <input id="timeline" type="range" min="0" max="300" value="0" aria-label="Timeline" />
+              <div class="timeline-label">
+                <span class="timeline-legend">
+                  <span id="legendAbove" class="legend above"></span>
+                  <span id="legendBelow" class="legend below"></span>
+                </span>
+                <span class="timeline-place">place at tick <strong id="placeTick">0</strong></span>
+              </div>
+            </div>
+            <div id="hand" class="hand"></div>
+            <div class="board-hint">tap a card to preview · swipe up or double-tap to play · when paused, rotate the view to scrub</div>
+            <button id="playToggle" class="corner-control corner-play">Pause</button>
+            <button id="handover" class="corner-control corner-handover" title="Let the bot play out the rest of the battle from the current timeline">Hand over to bot</button>
+            <p id="status" class="status"></p>
+            <div id="cardInfo" class="card-info hidden" role="dialog" aria-label="Card details">
+              <button id="cardInfoClose" class="card-info-close" aria-label="Close card details" title="Close">×</button>
+              <div id="cardInfoHead" class="card-info-head"></div>
+              <div id="cardInfoStatus" class="card-info-status hidden"></div>
+              <div id="cardInfoBody" class="card-info-body"></div>
+            </div>
+            <div id="cardInfoTip" class="card-info-tip hidden" role="tooltip"></div>
+          </div>
+        </div>
+      </section>
+
+      <section id="replay" class="view hidden">
+        <div class="replay-controls">
+          <label class="field">Recording
+            <select id="replayFiles"></select>
+          </label>
+          <label class="field">Battle
+            <input id="replayIndex" type="number" min="0" value="0" />
+          </label>
+          <button id="loadReplay" class="big">Load replay</button>
+        </div>
+        <div class="battle-head">
+          <div class="fighter-card" id="replay0"></div>
+          <div class="clock">tick <span id="replayClock">0</span></div>
+          <div class="fighter-card" id="replay1"></div>
+        </div>
+        <div class="board-wrap">
+          <div class="board-shell" id="replayShell">
+            <canvas id="replayBoard"></canvas>
+            <canvas id="replayOverlay" class="overlay"></canvas>
+          </div>
+          <div class="board-hint">drag to orbit · wheel or pinch to zoom · right-drag or two fingers to pan · double-click to reset</div>
+          <button id="resetReplayView" class="board-reset">Reset view</button>
+        </div>
+        <div class="timeline-wrap">
+          <div id="replayMarks" class="timeline-marks"></div>
+          <input id="replayScrub" type="range" min="0" max="0" value="0" />
+        </div>
+        <div class="controls">
+          <button id="playPause" class="big">Play</button>
+          <button id="stepBack" class="big">-1</button>
+          <button id="stepForward" class="big">+1</button>
+        </div>
+        <ul id="beats" class="beats"></ul>
+      </section>
+    </main>
+    <script type="module" src="./app.js?v=5"></script>
+  </body>
+</html>

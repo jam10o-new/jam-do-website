@@ -1,0 +1,116 @@
+{
+  "files": [
+    {
+      "path": "balance/full-004/battles.jsonl",
+      "size": 237201011,
+      "battles": [
+        {
+          "index": 0,
+          "file": "sample-0-0.json"
+        },
+        {
+          "index": 1,
+          "file": "sample-0-1.json"
+        }
+      ]
+    },
+    {
+      "path": "balance/full-001/battles.jsonl",
+      "size": 681209411,
+      "battles": [
+        {
+          "index": 0,
+          "file": "sample-1-0.json"
+        },
+        {
+          "index": 1,
+          "file": "sample-1-1.json"
+        }
+      ]
+    },
+    {
+      "path": "balance/arch-06/battles.jsonl",
+      "size": 16069929,
+      "battles": [
+        {
+          "index": 0,
+          "file": "sample-2-0.json"
+        },
+        {
+          "index": 1,
+          "file": "sample-2-1.json"
+        }
+      ]
+    },
+    {
+      "path": "balance/go-02/battles.jsonl",
+      "size": 2527858,
+      "battles": [
+        {
+          "index": 0,
+          "file": "sample-3-0.json"
+        },
+        {
+          "index": 1,
+          "file": "sample-3-1.json"
+        }
+      ]
+    },
+    {
+      "path": "balance/or-destruction-2/battles.jsonl",
+      "size": 601118,
+      "battles": [
+        {
+          "index": 0,
+          "file": "sample-4-0.json"
+        },
+        {
+          "index": 1,
+          "file": "sample-4-1.json"
+        }
+      ]
+    },
+    {
+      "path": "balance/sinkhole-02/battles.jsonl",
+      "size": 347939,
+      "battles": [
+        {
+          "index": 0,
+          "file": "sample-5-0.json"
+        },
+        {
+          "index": 1,
+          "file": "sample-5-1.json"
+        }
+      ]
+    },
+    {
+      "path": "balance/wheel-27/battles.jsonl",
+      "size": 2047834,
+      "battles": [
+        {
+          "index": 0,
+          "file": "sample-6-0.json"
+        },
+        {
+          "index": 1,
+          "file": "sample-6-1.json"
+        }
+      ]
+    },
+    {
+      "path": "balance/wheel-39/battles.jsonl",
+      "size": 19619768,
+      "battles": [
+        {
+          "index": 0,
+          "file": "sample-7-0.json"
+        },
+        {
+          "index": 1,
+          "file": "sample-7-1.json"
+        }
+      ]
+    }
+  ]
+}
