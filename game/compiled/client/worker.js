@@ -1,7 +1,7 @@
 /**
  * Web Worker entry for the client-only engine.
  *
- * Keeping playability scans, frame rebuilds and bot turns here means the
+ * Keeping cached step lookups, frame rebuilds and bot turns here means the
  * render loop and gesture handling never wait for the rules.
  */
 import { createEngineHost } from './api.js';

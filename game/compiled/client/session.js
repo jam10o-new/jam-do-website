@@ -9,7 +9,7 @@
 import { Rng } from '../core/rng.js';
 import { Battle } from '../core/battle/engine.js';
 import { BattleBots } from '../core/battle/bots.js';
-import { SOUL_START, UNIT, distance3D, effectiveRange, energyCostOf, eyeOf, isPlayableTick, levelOf, runTimeline, } from '../core/battle/sim.js';
+import { SOUL_START, runTimeline, } from '../core/battle/sim.js';
 import { specOf } from '../core/card/to-spec.js';
 import { EXAMPLES, SIGNATURE_ACTIONS } from '../content/examples.js';
 import { CHARACTERS } from '../content/characters.js';
@@ -165,174 +165,128 @@ function effectKinds(spec) {
 function cardTargetsFoe(spec) {
     return spec !== undefined && spec.effects.some((effect) => FOE_TARGETED.has(effect.kind));
 }
-/**
- * Cheap checks from `Battle.canPlace` that need no full timeline rebuild.
- * Returning a reason is safe: `canPlace` must reject that tick too.
- */
-function quickProblem(session, cardId, tick) {
-    const battle = session.battle;
-    const side = session.playerSide;
-    if (battle.over)
-        return 'the battle is over';
-    const spec = session.cards.get(cardId);
-    if (!spec)
-        return `unknown card: ${cardId}`;
-    if (!Number.isInteger(tick) || tick < 0 || tick >= battle.setup.durationTicks)
-        return 'tick is outside the timeline';
-    if (!battle.setup.fighters[side]?.loadout.includes(cardId))
-        return 'the fighter does not carry this card';
-    if (spec.lockedUntilLevel !== undefined && levelOf(battle.ctx, side, cardId) < spec.lockedUntilLevel) {
-        return `this card unlocks at level ${spec.lockedUntilLevel}`;
-    }
-    const state = battle.stateAt(tick);
-    const fighter = state.fighters[side];
-    const foe = state.fighters[1 - side];
-    if (fighter.dead)
-        return 'the fighter is down on that tick';
-    if (fighter.disabled.includes(cardId))
-        return 'this card has been crippled';
-    if (fighter.sacrificed.includes(cardId))
-        return 'this card was sacrificed';
-    if (!isPlayableTick(fighter, tick))
-        return `tick ${tick} is not playable for this fighter`;
-    if (spec.consumable && battle.timeline.some((other) => other.owner === side && other.cardId === cardId)) {
-        return 'this card has been used';
-    }
-    const freeCast = tick < fighter.freeCardsUntil;
-    if (freeCast) {
-        if (spec.kind === 'paradox-art' && fighter.paradoxSince < 0)
-            return 'a paradox art can only be used inside a paradox';
+function normalTick(tick) {
+    if (!Number.isFinite(tick))
         return null;
-    }
-    let energyHeld = 0;
-    let massHeld = 0;
-    for (const other of battle.timeline) {
-        if (other.owner !== side || other.cardId === null)
-            continue;
-        if (other.cardId === cardId) {
-            if (other.tick === tick)
-                return 'this card is already placed on that tick';
-            if (tick >= other.tick ? tick < other.tick + spec.cooldownTicks : other.tick < tick + spec.cooldownTicks) {
-                return 'the card is already placed close to this tick';
-            }
-        }
-        if (other.tick === tick) {
-            const earlier = session.cards.get(other.cardId);
-            if (earlier?.kind === 'paradox-art' && fighter.freeParadoxArt)
-                continue;
-            energyHeld += earlier?.energyCost ?? 0;
-            massHeld += earlier?.massCost ?? 0;
-        }
-    }
-    const tickEnergyCost = energyCostOf(battle.ctx, fighter, spec, tick);
-    const short = fighter.energy < tickEnergyCost + energyHeld || fighter.mass < spec.massCost + massHeld;
-    if (spec.kind === 'paradox-art') {
-        if (fighter.paradoxSince < 0)
-            return 'a paradox art can only be used inside a paradox';
-        if (!fighter.freeParadoxArt && short)
-            return 'not enough resources';
-    }
-    else if (short) {
-        return 'not enough resources';
-    }
-    const reach = effectiveRange(fighter, spec, tick);
-    if (reach !== null && !foe.dead && distance3D(fighter, foe) > reach * UNIT + Math.max(0, fighter.y - foe.y)) {
-        return 'the target will be out of range on that tick';
-    }
-    if (spec.needsVisibility && !foe.dead) {
-        if (foe.hiddenTicks > 0 && !spec.effects.some((effect) => effect.kind === 'mark' || (effect.kind === 'add-marker' && effect.reveal === true))) {
-            return 'the target will be hidden on that tick';
-        }
-        if (!state.terrain.lineOfSight(eyeOf(fighter), eyeOf(foe)))
-            return 'solid terrain will block line of sight';
-    }
-    return null;
+    const t = Math.floor(tick);
+    return Number.isInteger(t) ? t : null;
 }
-/** Whether the card may be placed on this tick, without rebuilding the timeline when a cheap rule rejects it. */
-function placementProblem(session, cardId, tick) {
-    const quick = quickProblem(session, cardId, tick);
-    if (quick !== null)
-        return quick;
-    return session.battle.canPlace(session.playerSide, cardId, tick);
-}
-/** Ticks in a useful order: from now forward, then earlier ticks; once time has stopped, latest first. */
-function ticksToTry(session) {
+/** Cheap availability from cached per-step state at one tick; never runs a timeline trial. */
+export function quickAvailability(session, cardId, tick) {
     const battle = session.battle;
-    const duration = battle.setup.durationTicks;
-    const ticks = [];
-    if (battle.now >= duration) {
-        for (let tick = duration - 1; tick >= 0; tick--)
-            ticks.push(tick);
-        return ticks;
-    }
-    for (let tick = battle.now; tick < duration; tick++)
-        ticks.push(tick);
-    for (let tick = battle.now - 1; tick >= 0; tick--)
-        ticks.push(tick);
-    return ticks;
-}
-/** Whether a card has any playable tick now, or may be placed on one specified tick. */
-export function availability(session, cardId, tick) {
-    const hand = (session.battle.setup.fighters[session.playerSide]?.loadout ?? []).includes(cardId);
-    if (!hand)
-        return { playable: false, reason: 'the fighter does not carry this card', tick: null };
-    const spec = session.cards.get(cardId);
     const side = session.playerSide;
-    const used = spec?.consumable === true && session.battle.timeline.some((placed) => placed.cardId === cardId);
-    const mine = session.battle.state.fighters[side];
-    const disabled = mine?.disabled.includes(cardId) ?? false;
-    const sacrificed = mine?.sacrificed.includes(cardId) ?? false;
-    const level = session.battle.setup.fighters[side]?.cardLevels?.[cardId] ?? 1;
-    const locked = spec?.lockedUntilLevel !== undefined && level < spec.lockedUntilLevel;
-    if (disabled)
-        return { playable: false, reason: 'crippled', tick: null };
-    if (sacrificed)
-        return { playable: false, reason: 'sacrificed', tick: null };
-    if (used)
-        return { playable: false, reason: 'used', tick: null };
-    if (locked)
-        return { playable: false, reason: 'locked', tick: null };
-    if (tick !== undefined && tick !== null) {
-        const problem = placementProblem(session, cardId, tick);
-        return { playable: problem === null, reason: problem, tick: problem === null ? tick : null };
-    }
-    let leadReason = null;
-    let otherReason = null;
-    for (const candidate of ticksToTry(session)) {
-        const problem = placementProblem(session, cardId, candidate);
-        if (problem === null)
-            return { playable: true, reason: null, tick: candidate };
-        if (problem.includes('ticks of lead'))
-            leadReason ??= problem;
-        else if (problem.includes('lead interval'))
-            leadReason ??= problem;
-        else
-            otherReason ??= problem;
-    }
-    return { playable: false, reason: otherReason ?? leadReason ?? 'no playable tick', tick: null };
+    const t = normalTick(tick);
+    if (t === null)
+        return { playable: false, reason: 'tick must be an integer', tick: null, provisional: true };
+    const problem = battle.quickCanPlace(side, cardId, t);
+    return {
+        playable: problem === null,
+        reason: problem,
+        tick: problem === null ? t : null,
+        provisional: true,
+    };
 }
-export function handAvailability(session, tick) {
+/** Exact availability on one tick: one placement trial, never a scan across the timeline. */
+export function availability(session, cardId, tick) {
+    const battle = session.battle;
+    const side = session.playerSide;
+    const t = tick === undefined || tick === null ? battle.now : normalTick(tick);
+    if (t === null)
+        return { playable: false, reason: 'tick must be an integer', tick: null };
+    const quick = battle.quickCanPlace(side, cardId, t);
+    if (quick !== null)
+        return { playable: false, reason: quick, tick: null };
+    const problem = battle.canPlace(side, cardId, t);
+    return { playable: problem === null, reason: problem, tick: problem === null ? t : null };
+}
+function cardIds(session) {
+    return session.battle.setup.fighters[session.playerSide]?.loadout ?? [];
+}
+/** Cheap, cached per-card statuses at one timeline step. */
+export function handQuickAvailability(session, tick) {
+    const battle = session.battle;
+    const t = tick === undefined || tick === null ? battle.now : normalTick(tick);
     const cards = {};
-    for (const id of session.battle.setup.fighters[session.playerSide]?.loadout ?? []) {
-        cards[id] = availability(session, id, tick);
+    if (t === null) {
+        for (const id of cardIds(session))
+            cards[id] = { playable: false, reason: 'tick must be an integer', tick: null, provisional: true };
+        return cards;
+    }
+    // Warm the cached step projection once; quickAvailability below stays O(1)
+    // per card and never rebuilds the timeline.
+    battle.resourceAt(t);
+    for (const id of cardIds(session))
+        cards[id] = quickAvailability(session, id, t);
+    return cards;
+}
+/** Exact per-card statuses at one tick (one trial per card; diagnostics only, not live play). */
+export function handAvailability(session, tick) {
+    const battle = session.battle;
+    const t = tick === undefined || tick === null ? battle.now : normalTick(tick);
+    const cards = {};
+    for (const id of cardIds(session)) {
+        cards[id] = t === null
+            ? { playable: false, reason: 'tick must be an integer', tick: null }
+            : availability(session, id, t);
     }
     return cards;
 }
-/** In revision, a player with nothing playable passes automatically instead of waiting on a removed Pass button. */
+/** Cached per-step resources and cheap card statuses for one timeline step. */
+export function stepOf(session, tick) {
+    const battle = session.battle;
+    const t = Math.max(0, Math.min(Math.floor(tick), battle.setup.durationTicks));
+    return {
+        tick: t,
+        resources: battle.resourceAt(t),
+        cards: handQuickAvailability(session, t),
+        now: battle.now,
+        phase: battle.phase,
+        over: battle.over,
+    };
+}
+/** All cached per-step resource states for the current timeline. */
+export function stepsOf(session) {
+    const battle = session.battle;
+    const lastPlaced = battle.timeline[battle.timeline.length - 1];
+    return {
+        steps: battle.resourceSteps,
+        now: battle.now,
+        durationTicks: battle.setup.durationTicks,
+        timelineVersion: lastPlaced ? lastPlaced.seq : 0,
+        phase: battle.phase,
+        over: battle.over,
+    };
+}
+/**
+ * In revision, a player with no playable placement passes automatically so
+ * the endgame does not stall on a removed Pass button. Candidate ticks are
+ * found with the cached quick check; only a candidate that passes it pays for
+ * a single exact placement trial before deciding.
+ */
 export function settleRevision(session) {
     const battle = session.battle;
-    const botSide = (1 - session.playerSide);
+    const side = session.playerSide;
+    const botSide = (1 - side);
     for (let guard = 0; guard < 16; guard++) {
         if (battle.over || battle.phase !== 'revision')
             return;
-        if (battle.inCheck(session.playerSide))
+        if (battle.inCheck(side))
             return;
         if (battle.turn === botSide) {
             botTurn(session);
             continue;
         }
-        const loadout = battle.setup.fighters[session.playerSide]?.loadout ?? [];
-        const anyPlayable = loadout.some((id) => availability(session, id).playable);
+        let anyPlayable = false;
+        outer: for (const id of cardIds(session)) {
+            for (let tick = battle.setup.durationTicks - 1; tick >= 0; tick--) {
+                if (battle.quickCanPlace(side, id, tick) !== null)
+                    continue;
+                if (battle.canPlace(side, id, tick) === null) {
+                    anyPlayable = true;
+                    break outer;
+                }
+            }
+        }
         if (anyPlayable)
             return;
         if (battle.pass() !== null)

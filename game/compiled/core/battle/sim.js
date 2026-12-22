@@ -247,7 +247,7 @@ function successChanceFor(state, fighter, tick) {
     }
     return Math.max(0, Math.min(1000, 1000 - Math.min(1000, penalty)));
 }
-function successRoll(placed, caster, state, tick) {
+export function successRoll(placed, caster, state, tick) {
     const chance = successChanceFor(state, caster, tick);
     if (chance >= 1000)
         return true;
@@ -259,7 +259,7 @@ function accuracyRoll(placed, caster, state, tick) {
         return true;
     return rollPermille(placed.seq * 37 + 3, tick, chance) < chance;
 }
-function barrenBlocksCard(state, caster, spec, tick) {
+export function barrenBlocksCard(state, caster, spec, tick) {
     const blocked = activeFields(state, tick).some((field) => field.spec.blocksEnemyAbilities === true &&
         fieldAffects(field, caster) &&
         insideField(field, caster));
@@ -308,7 +308,7 @@ function requirementMet(ctx, requirement, caster, target, state, tick) {
     }
 }
 /** Whether the caster is under a vision-warping field that hides targets between two distances. */
-function visionWarped(state, caster, target, tick) {
+export function visionWarped(state, caster, target, tick) {
     const distanceUnits = isqrt(distanceSquared(caster, target)) / UNIT;
     for (const field of activeFields(state, tick)) {
         if (field.owner === caster.id || !fieldAffects(field, caster) || !insideField(field, caster))
@@ -350,7 +350,7 @@ export function effectiveRange(caster, spec, tick) {
     const lastWasDash = caster.lastDashTick >= 0 && caster.lastCardTick === caster.lastDashTick && tick - caster.lastDashTick <= 2;
     return lastWasDash ? Math.floor((spec.rangeUnits * (1000 + synergy)) / 1000) : spec.rangeUnits;
 }
-function requirementsMet(ctx, state, placed, spec, tick) {
+export function requirementsMet(ctx, state, placed, spec, tick) {
     const caster = state.fighters[placed.owner];
     const target = state.fighters[(1 - placed.owner)];
     for (const effect of spec.effects) {

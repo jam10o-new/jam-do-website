@@ -1,5 +1,46 @@
-import { UNIT, distance3D, effectiveRange, energyCostOf, eyeOf, isPlayableTick, levelOf, rollPermille, runTimeline, } from './sim.js';
+import { UNIT, distance3D, effectiveRange, energyCostOf, eyeOf, isTowerAction, isPlayableTick, levelOf, requirementsMet, successRoll, visionWarped, barrenBlocksCard, rollPermille, runTimeline, } from './sim.js';
 import { entryTerrain } from './entry.js';
+function stepFighter(fighter, tick) {
+    return {
+        x: fighter.x,
+        y: fighter.y,
+        z: fighter.z,
+        health: fighter.health,
+        maxHealth: fighter.maxHealth,
+        energy: fighter.energy,
+        maxEnergy: fighter.maxEnergy,
+        mass: fighter.mass,
+        soul: fighter.soul,
+        maxSoul: fighter.maxSoul,
+        chromaticMass: fighter.chromaticMass,
+        maxChromaticMass: fighter.maxChromaticMass,
+        chroma: fighter.chroma,
+        maxChroma: fighter.maxChroma,
+        keyStat: fighter.keyStat,
+        entropyResistance: fighter.entropyResistance,
+        vulnerability: fighter.vulnerability,
+        paradoxExposure: fighter.paradoxExposure,
+        maxHealthCutPermille: fighter.maxHealthCutPermille,
+        swordStacks: fighter.swordStacks,
+        dashCount: fighter.dashCount,
+        dead: fighter.dead,
+        hidden: fighter.hiddenTicks > 0,
+        paradox: fighter.paradoxSince >= 0,
+        locked: tick < fighter.lockedUntil,
+        interrupted: tick <= fighter.interruptedUntil,
+        tickPlayable: isPlayableTick(fighter, tick),
+        freeCast: tick < fighter.freeCardsUntil,
+        freeParadoxArt: fighter.freeParadoxArt,
+        esotericLevel: fighter.esotericLevel,
+    };
+}
+function stepOf(state, tick) {
+    return {
+        tick,
+        fighters: [stepFighter(state.fighters[0], tick), stepFighter(state.fighters[1], tick)],
+        ambient: { energy: state.ambient.energy, chroma: state.ambient.chroma },
+    };
+}
 /**
  * A temporal battle between two fighters.
  *
@@ -55,6 +96,11 @@ export class Battle {
     #strictLead;
     /** Whether a side has spent its free check-response play. */
     #freeCheckUsed = [false, false];
+    /** Lazily cached resource projection, one entry per timeline step. */
+    #stepCache = [];
+    #stepCacheSim = null;
+    /** Simulation produced by the last successful whyItWouldFail trial, reused by place(). */
+    #lastTrial = null;
     constructor(setup, cards, options = {}) {
         this.setup = setup;
         const terrain = setup.terrain ?? (setup.entry === undefined ? undefined : entryTerrain(setup.entry));
@@ -98,6 +144,58 @@ export class Battle {
     stateAt(tick) {
         const last = this.#sim.states.length - 1;
         return this.#sim.states[Math.max(0, Math.min(Math.floor(tick), last))];
+    }
+    #ensureStepCache() {
+        if (this.#stepCacheSim === this.#sim)
+            return;
+        this.#stepCacheSim = this.#sim;
+        this.#stepCache = new Array(this.#sim.states.length);
+    }
+    /** Cached resource projection for one step of the current timeline. */
+    resourceAt(tick) {
+        this.#ensureStepCache();
+        const index = Math.max(0, Math.min(Math.floor(tick), this.#stepCache.length - 1));
+        let step = this.#stepCache[index];
+        if (step === undefined) {
+            step = stepOf(this.#sim.states[index], index);
+            this.#stepCache[index] = step;
+        }
+        return step;
+    }
+    /** Every step's cached resource projection, built once per timeline. */
+    get resourceSteps() {
+        this.#ensureStepCache();
+        for (let tick = 0; tick < this.#stepCache.length; tick++) {
+            if (this.#stepCache[tick] === undefined)
+                this.#stepCache[tick] = stepOf(this.#sim.states[tick], tick);
+        }
+        return this.#stepCache;
+    }
+    /**
+     * Fast resource-only affordability check at one cached step. Used by bots to
+     * pick candidate ticks before asking for an expensive placement trial.
+     */
+    affordableAt(side, spec, tick) {
+        const step = this.resourceAt(tick);
+        const fighter = step.fighters[side];
+        // Every refusal here is also a refusal in canPlace: this is only a cheap
+        // pre-filter so bots do not start a timeline trial for an impossible tick.
+        if (fighter.dead || !fighter.tickPlayable || fighter.locked || fighter.interrupted)
+            return false;
+        if (spec.kind === 'paradox-art' && !fighter.paradox)
+            return false;
+        if (fighter.freeCast)
+            return true;
+        let energy = spec.kind === 'paradox-art' && fighter.freeParadoxArt ? 0 : spec.energyCost;
+        if (isTowerAction(spec) && fighter.esotericLevel > 0) {
+            const cut = fighter.esotericLevel >= 2 ? 300 : 150;
+            energy = Math.floor((energy * (1000 - cut)) / 1000);
+        }
+        if (fighter.energy < energy)
+            return false;
+        if (fighter.soul < (spec.soulCost ?? 0))
+            return false;
+        return true;
     }
     fighter(side) {
         return this.state.fighters[side];
@@ -153,6 +251,18 @@ export class Battle {
      * card.
      */
     canPlace(side, cardId, tick, ignoreCheck = false) {
+        this.#lastTrial = null;
+        return this.#placementProblem(side, cardId, tick, ignoreCheck, false);
+    }
+    /**
+     * Cheap refusal check on one tick without rebuilding the timeline. Returns
+     * null when the card is provisionally playable; the engine still runs the
+     * full trial inside place(). Never scans other ticks.
+     */
+    quickCanPlace(side, cardId, tick, ignoreCheck = false) {
+        return this.#placementProblem(side, cardId, tick, ignoreCheck, true);
+    }
+    #placementProblem(side, cardId, tick, ignoreCheck, quick) {
         if (this.over)
             return 'the battle is over';
         const spec = this.ctx.cards.get(cardId);
@@ -166,7 +276,8 @@ export class Battle {
         if (spec.lockedUntilLevel !== undefined && levelOf(this.ctx, side, cardId) < spec.lockedUntilLevel) {
             return `this card unlocks at level ${spec.lockedUntilLevel}`;
         }
-        const fighter = this.#sim.states[tick].fighters[side];
+        const state = this.#sim.states[tick];
+        const fighter = state.fighters[side];
         if (fighter.dead)
             return 'the fighter is down on that tick';
         if (fighter.disabled.includes(cardId))
@@ -246,9 +357,43 @@ export class Battle {
                 return unmet;
         }
         // In check, only a card that gets the fighter out of check may be placed.
-        if (!ignoreCheck && this.inCheck(side) && !this.#wouldSurvive(side, cardId, tick)) {
+        // (A quick precheck leaves the check test to place().)
+        if (!quick && !ignoreCheck && this.inCheck(side) && !this.#wouldSurvive(side, cardId, tick)) {
             return 'this card does not get the fighter out of check';
         }
+        // Cheap checks for the reasons a placement trial would fizzle on its
+        // first resolution. Refusing here avoids a full timeline rebuild for both
+        // bots and the player's single-tick status. Every refusal matches the
+        // fizzle message the trial would give.
+        if (tick < fighter.lockedUntil)
+            return 'the fighter is locked down on that tick';
+        if (tick <= fighter.interruptedUntil)
+            return 'the fighter is interrupted on that tick';
+        const target = state.fighters[(1 - side)];
+        if (spec.rangeUnits !== null && target.dead)
+            return 'the target will be down on that tick';
+        if (spec.kind !== 'passive' && barrenBlocksCard(state, fighter, spec, tick))
+            return 'a barren zone disables that ability on that tick';
+        const reach = effectiveRange(fighter, spec, tick);
+        if (reach !== null && !target.dead && distance3D(fighter, target) > reach * UNIT + Math.max(0, fighter.y - target.y)) {
+            return 'the target will be out of range on that tick';
+        }
+        const reveals = spec.effects.some((effect) => effect.kind === 'mark' || (effect.kind === 'add-marker' && effect.reveal === true));
+        if (spec.needsVisibility && target.hiddenTicks > 0 && !reveals)
+            return 'the target will be hidden on that tick';
+        if (spec.needsVisibility && visionWarped(state, fighter, target, tick))
+            return 'warped vision hides the target on that tick';
+        if (spec.needsVisibility && !state.terrain.lineOfSight(eyeOf(fighter), eyeOf(target))) {
+            return 'solid terrain will block line of sight';
+        }
+        if (!requirementsMet(this.ctx, state, { seq: this.#seq, owner: side, cardId, tick, placedAt: this.now, burn: null }, spec, tick)) {
+            return 'its trigger condition is not met on that tick';
+        }
+        if (!successRoll({ seq: this.#seq, owner: side, cardId, tick, placedAt: this.now, burn: null }, fighter, state, tick)) {
+            return 'its success chance fails on that tick';
+        }
+        if (quick)
+            return null;
         // A card is only accepted if it would resolve on that tick, and so would every repeat of it.
         return this.#whyItWouldFail(side, cardId, tick);
     }
@@ -267,7 +412,18 @@ export class Battle {
         const problem = this.canPlace(side, cardId, tick);
         if (problem)
             return problem;
-        this.#insert(side, cardId, tick, null);
+        const trial = this.#lastTrial;
+        this.#lastTrial = null;
+        if (trial !== null && trial.seq === this.#seq && trial.side === side && trial.cardId === cardId && trial.tick === tick) {
+            this.timeline.push(trial.placed);
+            this.#seq += 1;
+            this.#sim = trial.sim;
+            for (const state of this.#sim.states)
+                state.timeline = this.timeline;
+        }
+        else {
+            this.#insert(side, cardId, tick, null);
+        }
         this.#passes = 0;
         if (this.phase === 'revision')
             this.turn = this.turn === 0 ? 1 : 0;
@@ -331,6 +487,7 @@ export class Battle {
     #insert(side, cardId, tick, burn) {
         this.timeline.push({ seq: this.#seq++, owner: side, cardId, tick, placedAt: this.now, burn });
         this.#sim = runTimeline(this.ctx, this.timeline);
+        this.#lastTrial = null;
     }
     /** Apply every consequence of the current timeline, in time order. */
     #settle() {
@@ -651,11 +808,19 @@ export class Battle {
     }
     /** Why this card, placed on that tick, would fail. Null if it would resolve at every tick it is due. */
     #whyItWouldFail(side, cardId, tick) {
-        const trial = [...this.timeline, { seq: -1, owner: side, cardId, tick, placedAt: this.now, burn: null }];
-        const resolutions = runTimeline(this.ctx, trial).outcomes.filter((o) => o.seq === -1);
+        const seq = this.#seq;
+        const placed = { seq, owner: side, cardId, tick, placedAt: this.now, burn: null };
+        const trial = [...this.timeline, placed];
+        const sim = runTimeline(this.ctx, trial);
+        const resolutions = sim.outcomes.filter((o) => o.seq === seq);
         const failed = resolutions.find((o) => o.result === 'fizzled');
-        if (!failed)
-            return resolutions.length > 0 ? null : 'the card is not due on that tick';
+        if (!failed) {
+            if (resolutions.length === 0)
+                return 'the card is not due on that tick';
+            this.#lastTrial = { side, cardId, tick, seq, placed, sim };
+            return null;
+        }
+        this.#lastTrial = null;
         if (failed.cause === null)
             return 'it would fail on that tick';
         // The first resolution may succeed while a repeat fails later on.

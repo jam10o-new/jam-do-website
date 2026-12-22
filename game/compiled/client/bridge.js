@@ -1,9 +1,10 @@
 /**
  * Main-thread bridge to the client-side engine.
  *
- * The battle runs in a Web Worker when one is available (so scans and bot
- * turns never block the interface) and falls back to the same engine on the
- * main thread for Node tests or hosts without module workers. Replays are
+ * The battle runs in a Web Worker when one is available (so cached step
+ * lookups, frame rebuilds and bot turns never block the interface) and falls
+ * back to the same engine on the main thread for Node tests or hosts without
+ * module workers. Replays are
  * static files next to the compiled client; no API server is involved.
  */
 import { createEngineHost, } from './api.js';
@@ -92,11 +93,17 @@ export const engine = {
     state(session, tick = null) {
         return request('state', [session, tick]);
     },
-    legal(session, cardId) {
-        return request('legal', [session, cardId]);
+    legal(session, cardId, tick = null) {
+        return request('legal', [session, cardId, tick]);
     },
     playable(session, tick = null) {
         return request('playable', [session, tick]);
+    },
+    step(session, tick) {
+        return request('step', [session, tick]);
+    },
+    steps(session) {
+        return request('steps', [session]);
     },
     frames(session) {
         return request('frames', [session]);

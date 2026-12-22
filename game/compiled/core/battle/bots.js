@@ -77,11 +77,9 @@ export class BattleBots {
             if (!this.#ready(battle, side, card) || !this.#requirementsLikelyMet(battle, side, card))
                 continue;
             let tick = battle.nextPlayable(side, battle.now + card.spec.leadTicks);
-            for (let tries = 0; tick >= 0 && tries < 8; tries++) {
-                if (battle.canPlace(side, card.id, tick) === null) {
-                    if (battle.place(side, card.id, tick) === null)
-                        return;
-                }
+            for (let tries = 0; tick >= 0 && tries < 12; tries++) {
+                if (battle.affordableAt(side, card.spec, tick) && battle.place(side, card.id, tick) === null)
+                    return;
                 tick = battle.nextPlayable(side, tick + 1);
             }
         }
@@ -473,7 +471,7 @@ export class BattleBots {
                     for (const deflect of held.filter((candidate) => this.#has(candidate, 'retarget') && ready(candidate))) {
                         const from = battle.nextPlayable(side, battle.now);
                         for (let tick = from; tick >= 0 && tick < soonest && tick <= battle.now + 12; tick = battle.nextPlayable(side, tick + 1)) {
-                            if (battle.canPlace(side, deflect.id, tick) !== null)
+                            if (!battle.affordableAt(side, deflect.spec, tick))
                                 continue;
                             if (battle.place(side, deflect.id, tick) === null)
                                 return true;
@@ -640,16 +638,24 @@ export class BattleBots {
     /** Place a card on the first tick from `from` on which the rules allow it and it will resolve. */
     #placeWhereItLands(battle, side, cardId, from) {
         const spec = this.#cards.get(cardId);
-        if (spec && !this.#requirementsLikelyMet(battle, side, { id: cardId, spec }))
+        if (!spec)
+            return false;
+        if (!this.#requirementsLikelyMet(battle, side, { id: cardId, spec }))
             return false;
         const key = `${side}:${cardId}`;
         if ((this.#retryAfter.get(key) ?? -1) > battle.now)
             return false;
-        for (let tick = from; tick < from + 5; tick++) {
-            if (battle.canPlace(side, cardId, tick) !== null)
+        const limit = Math.min(battle.setup.durationTicks, from + 36);
+        let tried = 0;
+        for (let tick = from; tick < limit && tried < 5; tick++) {
+            // Use the engine's cached per-step resource states to skip unaffordable steps.
+            if (!battle.affordableAt(side, spec, tick))
                 continue;
-            this.#retryAfter.delete(key);
-            return battle.place(side, cardId, tick) === null;
+            tried += 1;
+            if (battle.place(side, cardId, tick) === null) {
+                this.#retryAfter.delete(key);
+                return true;
+            }
         }
         this.#retryAfter.set(key, battle.now + 3);
         return false;

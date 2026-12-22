@@ -1,5 +1,5 @@
 import { archetypeFighter } from '../core/balance/fighters.js';
-import { COLORS, availability, botTurn, framesOf, handAvailability, handOverToBot, namedFighter, replayFromRecord, settleRevision, startBattleBetween, stateOf, } from './session.js';
+import { COLORS, availability, botTurn, framesOf, handQuickAvailability, handOverToBot, namedFighter, replayFromRecord, settleRevision, startBattleBetween, stateOf, stepOf, stepsOf, } from './session.js';
 function safe(run) {
     try {
         return run();
@@ -59,16 +59,17 @@ export function createEngineHost() {
                 };
             });
         },
-        legal(sessionId, cardId) {
+        legal(sessionId, cardId, tick = null) {
             return safe(() => {
                 const session = sessionFor(sessionId);
                 if (!session)
                     return { error: 'unknown session' };
-                // The earliest tick on which the card may actually be placed. A card
-                // with lead needs its whole lead to be legal, so scanning is the
-                // honest way to answer. Past ticks are legal too, so if none lies
-                // ahead, the latest playable past tick is preferred.
-                const found = availability(session, String(cardId));
+                if (tick !== null && tick !== undefined && !Number.isInteger(tick))
+                    return { error: 'tick must be an integer' };
+                // One tick only: never search the timeline for a playable step. The
+                // user-facing path disables scanning and drives statuses from cached
+                // per-step state instead.
+                const found = availability(session, String(cardId), tick === undefined ? null : tick);
                 return { tick: found.tick, error: found.playable ? null : found.reason };
             });
         },
@@ -79,7 +80,31 @@ export function createEngineHost() {
                     return { error: 'unknown session' };
                 if (tick !== null && tick !== undefined && !Number.isInteger(tick))
                     return { error: 'tick must be an integer' };
-                return { cards: handAvailability(session, tick === undefined ? null : tick) };
+                const t = tick === undefined || tick === null ? session.battle.now : tick;
+                return {
+                    cards: handQuickAvailability(session, t),
+                    tick: t,
+                    resources: session.battle.resourceAt(t),
+                    provisional: true,
+                };
+            });
+        },
+        step(sessionId, tick) {
+            return safe(() => {
+                const session = sessionFor(sessionId);
+                if (!session)
+                    return { error: 'unknown session' };
+                if (!Number.isInteger(tick))
+                    return { error: 'tick must be an integer' };
+                return stepOf(session, tick);
+            });
+        },
+        steps(sessionId) {
+            return safe(() => {
+                const session = sessionFor(sessionId);
+                if (!session)
+                    return { error: 'unknown session' };
+                return stepsOf(session);
             });
         },
         frames(sessionId) {
@@ -87,7 +112,10 @@ export function createEngineHost() {
                 const session = sessionFor(sessionId);
                 if (!session)
                     return { error: 'unknown session' };
-                return { frames: framesOf(session) };
+                // Frames and the cached per-step resource states are produced from
+                // the same timeline snapshot, so scrubbing needs no further engine
+                // calls for the resources shown on each step.
+                return { frames: framesOf(session), resources: session.battle.resourceSteps };
             });
         },
         place(sessionId, cardId, tick) {

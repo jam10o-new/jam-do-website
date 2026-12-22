@@ -1185,6 +1185,8 @@ let playability = new Map();
 let playabilityLoaded = false;
 let playabilityKey = '';
 let playabilityToken = 0;
+let playabilityCache = new Map();
+let stepResources = null;
 let advanceClock = 0;
 let advanceInFlight = false;
 let battleEpoch = 0;
@@ -1201,7 +1203,7 @@ function defaultStatus() {
     return `Battle over: ${state.winner === null ? 'draw' : `${state.names[state.winner]} wins`} (${state.reason})`;
   }
   if (Array.isArray(state.inCheck) && state.inCheck[state.playerSide]) {
-    return 'You are in check. Place a card that gets you out of check; past ticks are allowed.';
+    return 'You are in check. Scrub the timeline and place a card that gets you out of check; past ticks are allowed.';
   }
   if (state.phase === 'revision') {
     return 'Time has stopped. Scrub the timeline and place a card to revise the battle.';
@@ -1261,6 +1263,8 @@ $('start').addEventListener('click', async () => {
     playabilityLoaded = false;
     playabilityKey = '';
     playabilityToken++;
+    playabilityCache = new Map();
+    stepResources = null;
     await refreshBattleFrames();
     playPos = clamp(state.now, 0, frames ? frames.length - 1 : state.now);
     scrubTick = playPos;
@@ -1285,6 +1289,10 @@ async function refreshBattleFrames() {
   const result = await engine.frames(session);
   if (result.error) throw new Error(result.error);
   frames = result.frames;
+  stepResources = Array.isArray(result.resources) ? result.resources : null;
+  playabilityCache = new Map();
+  playabilityLoaded = false;
+  playabilityToken++;
   battleBoard.resetTerrain(baseTops);
   terrainApplied = 0;
 }
@@ -1304,13 +1312,23 @@ function applyBattleTerrainTo(tick) {
   terrainApplied = target;
 }
 
-function fighterCard(element, index, fighter) {
+function fighterCard(element, index, fighter, cachedStep = null) {
   if (!state || !fighter) return;
   const colour = state.colors[index];
   const name = state.names[index];
   const maxHealth = fighter.maxHealth || 300;
   const share = clamp((fighter.health / maxHealth) * 100, 0, 100);
   const extras = [];
+  if (fighter.energy !== undefined) {
+    const resourceBits = [`${fighter.energy}/${fighter.maxEnergy || fighter.energy} energy`];
+    if (cachedStep) {
+      resourceBits.push(`${cachedStep.mass} mass`);
+      if (cachedStep.maxSoul) resourceBits.push(`${cachedStep.soul}/${cachedStep.maxSoul} soul`);
+      if (cachedStep.maxChromaticMass) resourceBits.push(`${cachedStep.chromaticMass}/${cachedStep.maxChromaticMass} chromatic`);
+      if (cachedStep.maxChroma) resourceBits.push(`${cachedStep.chroma}/${cachedStep.maxChroma} chroma`);
+    }
+    extras.push(resourceBits.join(' · '));
+  }
   if (fighter.keyStat) extras.push(`key ${fighter.keyStat}`);
   if (fighter.vulnerability) extras.push(`vulnerability ${fighter.vulnerability}`);
   if (fighter.paradoxExposure) extras.push(`exposure ${fighter.paradoxExposure}`);
@@ -1320,38 +1338,56 @@ function fighterCard(element, index, fighter) {
   if (fighter.dashCount) extras.push(`dashes ${fighter.dashCount}`);
   const stats = extras.length > 0 ? `<div class="fighter-stats">${extras.join(' · ')}</div>` : '';
   element.innerHTML = `<div class="name" style="color:${HEX[colour]}">${name}${index === state.playerSide ? ' (you)' : ''}</div>
-    <div>${fighter.health}/${maxHealth} hp${fighter.energy !== undefined ? ` · ${fighter.energy} energy` : ''}</div>${stats}
+    <div>${fighter.health}/${maxHealth} hp</div>${stats}
     <div class="bar"><div style="width:${share}%;background:${HEX[colour]}"></div></div>`;
 }
 
-/** Mark loaded playability stale as soon as the asked tick changes. */
+/** Key for the cached step status; timeline version + viewed tick. */
+function playabilityKeyFor(tick = null) {
+  const version = state ? (state.timelineVersion ?? 0) : 0;
+  const t = tick === null || tick === undefined ? (state ? state.now : 0) : Math.floor(tick);
+  return `${version}:${t}`;
+}
+
+/** Mark the asked tick changed; cached per-step status updates when quick result returns. */
 function invalidatePlayability(tick = null) {
-  const key = tick === null ? 'base' : `tick:${Math.floor(tick)}`;
+  const key = playabilityKeyFor(tick);
   if (playabilityKey === key) return;
   playabilityKey = key;
-  playabilityLoaded = false;
-  playabilityToken++;
   updateHand();
 }
 
-/** Refresh the playable cards. Omit tick for the present state, give one to check that tick alone. */
+/**
+ * Read cheap provisional card statuses for one cached timeline step. This is
+ * a single-step lookup on the engine's cached resource states: it never scans
+ * ticks and never rebuilds the timeline.
+ */
 async function refreshPlayability(tick = null) {
   if (!session || !state) return;
-  const key = tick === null ? 'base' : `tick:${Math.floor(tick)}`;
+  const key = playabilityKeyFor(tick);
+  const cached = playabilityCache.get(key);
+  if (cached) {
+    playabilityKey = key;
+    playability = new Map(Object.entries(cached));
+    playabilityLoaded = true;
+    updateHand();
+    return;
+  }
   if (playabilityKey !== key) {
     playabilityKey = key;
-    playabilityLoaded = false;
     updateHand();
   }
   const token = ++playabilityToken;
   try {
-    const result = await engine.playable(session, tick === null ? null : Math.floor(tick));
+    const result = await engine.playable(session, tick === null || tick === undefined ? null : Math.floor(tick));
     if (token !== playabilityToken) return;
     if (result.error) {
       setStatus(result.error);
       return;
     }
-    playability = new Map(Object.entries(result.cards ?? {}));
+    const cards = result.cards ?? {};
+    playabilityCache.set(key, cards);
+    playability = new Map(Object.entries(cards));
     playabilityLoaded = true;
     updateHand();
   } catch (error) {
@@ -1362,9 +1398,9 @@ async function refreshPlayability(tick = null) {
 function cardStatus(card) {
   if (!card) return { playable: false, reason: 'unavailable' };
   if (!card.usable) return { playable: false, reason: card.reason ?? 'unavailable' };
-  if (!playabilityLoaded) return { playable: false, reason: 'checking playable ticks…' };
+  if (!playabilityLoaded) return { playable: false, reason: 'checking this tick…' };
   const info = playability.get(card.id);
-  if (!info || !info.playable) return { playable: false, reason: info?.reason ?? 'no playable tick' };
+  if (!info || !info.playable) return { playable: false, reason: info?.reason ?? 'not playable at this tick' };
   return { playable: true, reason: null };
 }
 
@@ -1754,9 +1790,10 @@ function updateCardInfoStatus(card) {
   } else if (state && state.over) {
     text = 'Battle over — this card can no longer be played.';
   } else if (!playabilityLoaded) {
-    text = 'Checking where this card can be played…';
+    text = 'Checking this tick…';
   } else if (!status.playable) {
-    text = status.reason ? `Not playable right now: ${status.reason}.` : 'Not playable right now.';
+    const where = scrubbed ? ` at tick ${scrubTick}` : ' right now';
+    text = status.reason ? `Not playable${where}: ${status.reason}. Scrub the timeline to another tick.` : `Not playable${where}.`;
   } else {
     tone = 'ok';
     text = `Ready to play${scrubbed ? ` at tick ${scrubTick}` : ''} — swipe up or double-tap this card.`;
@@ -1944,9 +1981,9 @@ async function runSelectCard(card) {
     battlePlaying = false;
     advanceClock = 0;
     clearScrubRefresh();
+    updateButtons();
   }
   updateHand();
-  updateButtons();
   updateProspective();
   if (state.over && card.usable) {
     setStatus('');
@@ -1966,35 +2003,14 @@ async function runSelectCard(card) {
     updateHand();
     return false;
   }
-  if (!scrubbed) {
-    setStatus('Checking where this card can be placed…');
-    try {
-      const legal = await engine.legal(session, card.id);
-      if (version !== selectedCardVersion) return false;
-      if (legal.error) {
-        setStatus(legal.error);
-        updateHand();
-        return false;
-      }
-      if (legal.tick !== null) {
-        const last = frames ? frames.length - 1 : state.durationTicks;
-        scrubToPosition(clamp(legal.tick, 0, last), 'none', false);
-        await refreshPlayability(scrubTick);
-        if (version !== selectedCardVersion) return false;
-      }
-      setStatus('');
-    } catch (error) {
-      if (version === selectedCardVersion) setStatus(`Could not check legality: ${error}`);
-      return false;
-    }
-  } else {
-    await refreshPlayability(scrubTick);
-    if (version !== selectedCardVersion) return false;
-    const statusHere = cardStatus(card);
-    setStatus(statusHere.playable ? '' : statusHere.reason);
-    updateHand();
-    return statusHere.playable && selectedCard === card.id;
-  }
+  // Selecting never searches for a playable step and never scrubs the
+  // timeline for the player. The hand shows cheap status for the tick the
+  // player is looking at; scrub to any tick and the status updates there.
+  const tick = scrubbed ? scrubTick : null;
+  await refreshPlayability(tick);
+  if (version !== selectedCardVersion) return false;
+  const here = cardStatus(card);
+  setStatus(here.playable ? '' : (here.reason ? `Not playable at this tick: ${here.reason}. Scrub to another tick.` : 'Not playable at this tick.'));
   updateHand();
   return selectedCard === card.id;
 }
@@ -2113,15 +2129,15 @@ function scrubToPosition(pos, refreshMode = 'now', clearMessage = true) {
     clearScrubRefresh();
     void refreshPlayability(scrubTick);
   } else if (refreshMode === 'delay') {
-    // While the view is still turning, wait for the scrub to settle before
-    // asking the server about every tick.
+    // Coalesce rapid orbit scrubbing; the engine returns the cached step
+    // status in one cheap lookup, with no timeline trial or tick scan.
     invalidatePlayability(scrubTick);
     clearScrubRefresh();
     scrubRefreshTimer = setTimeout(() => {
       scrubRefreshTimer = 0;
       if (!state || !frames) return;
       if (scrubbed && scrubTick === floor) void refreshPlayability(floor);
-    }, 90);
+    }, 45);
   }
 }
 
@@ -2143,9 +2159,13 @@ function updateBattleHud() {
   const floor = clamp(Math.floor(playPos), 0, len - 1);
   const frame = frames ? frames[floor] : null;
   const shown = frame ?? state;
+  const cached = stepResources && stepResources[floor] ? stepResources[floor] : null;
+  const shownFighters = cached
+    ? shown.fighters.map((fighter, index) => ({ ...fighter, ...cached.fighters[index] }))
+    : shown.fighters;
   $('clock').textContent = `${frame ? frame.tick : state.now} (now ${state.now})`;
-  fighterCard($('fighter0'), 0, shown.fighters[0]);
-  fighterCard($('fighter1'), 1, shown.fighters[1]);
+  fighterCard($('fighter0'), 0, shownFighters[0], cached ? cached.fighters[0] : null);
+  fighterCard($('fighter1'), 1, shownFighters[1], cached ? cached.fighters[1] : null);
   const timeline = $('timeline');
   timeline.max = String(Math.max(0, frames ? frames.length - 1 : state.durationTicks));
   if (!scrubbingTimeline) timeline.value = String(scrubTick);
@@ -2247,7 +2267,12 @@ async function applyRealtimeState(newState, epoch) {
   updateBattleHud();
   updateBattleScene();
   updatePlayhead();
-  if (!scrubbed && !selectedCard && state.phase === 'live' && !state.over) void refreshPlayability(null);
+  if (scrubbed || selectedCard) {
+    if (timelineChanged || !playabilityLoaded) void refreshPlayability(scrubbed ? scrubTick : null);
+  } else if (state.phase === 'live' && !state.over) {
+    void refreshPlayability(null);
+  }
+  if (timelineChanged) updateHand();
   updateButtons();
 }
 
@@ -2281,11 +2306,6 @@ async function playSelectedCard() {
   if (busy || !state || state.over) return;
   if (!selectedCard) {
     setStatus('Pick a card first.');
-    return;
-  }
-  const status = cardStatus(state.hand.find((card) => card.id === selectedCard));
-  if (!status.playable) {
-    setStatus(status.reason);
     return;
   }
   const cardId = selectedCard;
@@ -2327,16 +2347,8 @@ async function playCardByGesture(card) {
     await pendingSelection.promise;
     if (selectedCard !== cardId) return;
   }
-  if (!playabilityLoaded) {
-    await refreshPlayability(scrubbed ? scrubTick : null);
-    if (!state || state.over || busy || selectedCard !== cardId) return;
-  }
-  const current = state.hand.find((candidate) => candidate.id === cardId) ?? card;
-  const status = cardStatus(current);
-  if (!status.playable) {
-    setStatus(status.reason);
-    return;
-  }
+  // Let the engine's place() answer with the exact rule when a card is tried;
+  // the cached step status is only a visual preview and may be provisional.
   await playSelectedCard();
 }
 
