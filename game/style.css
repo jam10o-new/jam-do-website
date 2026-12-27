@@ -270,6 +270,13 @@ body[data-view="battle"] .crt { opacity: 0.7; }
 }
 .menu-item:hover { background: rgba(255, 79, 216, 0.22); }
 .menu-item .mi { display: inline-flex; color: var(--magenta); }
+.menu-home-link {
+  text-decoration: none;
+  color: var(--muted);
+  border-top: 1px solid rgba(255, 255, 255, 0.09);
+  margin-top: 2px;
+}
+.menu-home-link:hover { color: var(--text); }
 
 /* ------------------------------------------------------------- overlays --- */
 

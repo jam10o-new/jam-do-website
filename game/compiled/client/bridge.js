@@ -137,10 +137,15 @@ export const engine = {
     },
 };
 function replayBaseUrl() {
-    const base = documentBaseUri();
-    if (base && /^https?:/i.test(base))
-        return new URL('./compiled/replays/', base).href;
-    return '/compiled/replays/';
+    try {
+        return new URL('../replays/', import.meta.url).href;
+    }
+    catch {
+        const base = documentBaseUri();
+        if (base && /^https?:/i.test(base))
+            return new URL('./compiled/replays/', base).href;
+        return './compiled/replays/';
+    }
 }
 async function fetchJson(url) {
     const response = await fetch(url, { cache: 'no-store' });
