@@ -155,6 +155,7 @@ const WHOLE_WAIT_PER_MILLE = [0, 400, 500, 600, 700, 800];
 const AFTER_BATTLE_PER_MILLE = [10, 30, 80, 150, 250, 400];
 /** Words for a generated name, by the card's main effect. */
 const NOUNS = {
+    entry: ['Ground', 'Threshold', 'Foundation'],
     damage: ['Bolt', 'Strike', 'Burst', 'Lance'],
     heal: ['Mend', 'Restoration'],
     'drain-energy': ['Siphon', 'Drain'],

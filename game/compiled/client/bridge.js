@@ -99,6 +99,9 @@ export const engine = {
     playable(session, tick = null) {
         return request('playable', [session, tick]);
     },
+    mayPlay(session, tick = null) {
+        return request('mayPlay', [session, tick]);
+    },
     step(session, tick) {
         return request('step', [session, tick]);
     },
@@ -117,20 +120,27 @@ export const engine = {
     pass(session) {
         return request('pass', [session]);
     },
-    handover(session) {
-        return request('handover', [session]);
+    handover(session, locked) {
+        return request('handover', locked === undefined ? [session] : [session, locked]);
+    },
+    newMatch(requestBody = {}) {
+        return request('newMatch', [requestBody]);
+    },
+    matchState(matchId) {
+        return request('matchState', [matchId]);
+    },
+    matchAct(matchId, action) {
+        return request('matchAct', [matchId, action]);
+    },
+    matchAdvance(matchId, ticks = 1) {
+        return request('matchAdvance', [matchId, ticks]);
     },
 };
 function replayBaseUrl() {
-    try {
-        return new URL('../replays/', import.meta.url).href;
-    }
-    catch {
-        const base = documentBaseUri();
-        if (base && /^https?:/i.test(base))
-            return new URL('./compiled/replays/', base).href;
-        return './compiled/replays/';
-    }
+    const base = documentBaseUri();
+    if (base && /^https?:/i.test(base))
+        return new URL('./compiled/replays/', base).href;
+    return '/compiled/replays/';
 }
 async function fetchJson(url) {
     const response = await fetch(url, { cache: 'no-store' });

@@ -18,7 +18,7 @@ export function formatReport(match) {
         return [
             p.name,
             `${character.name} "${character.title}"`,
-            ARCHETYPE_OF_COLOR[character.primary],
+            character.colorless === true ? 'uncoloured' : ARCHETYPE_OF_COLOR[character.primary],
             p.money.toString(),
             p.towerLevel.toString(),
             p.lives.toString(),

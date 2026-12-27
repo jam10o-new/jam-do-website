@@ -282,6 +282,10 @@ export function effectPoints(effect, level) {
                 (effect.passive.rewindParadox ? 18 : 0) +
                 (effect.passive.unstoppable ? 8 : 0) +
                 (effect.passive.equipment ? 0 : 0));
+        // An entry card reshapes the arena before the first tick: cover, high
+        // ground and crystal on its fighter's side.
+        case 'entry':
+            return 85;
         case 'lose-life':
             return 60;
         case 'money':

@@ -1,4 +1,4 @@
-import { battleCosts, isAfterBattle, isPassive } from './composition.js';
+import { battleCosts, isAfterBattle, isEntry, isPassive } from './composition.js';
 import { effectPoints } from './balance.js';
 const isUnlock = (cost) => cost.kind === 'unlock-level';
 /** Lead time by rarity, for a card with no cost of lead time. */
@@ -50,7 +50,8 @@ export const MOST_ENERGY = 80;
 export function specOf(id, card, level = Number.MAX_SAFE_INTEGER) {
     const costs = battleCosts(card.costs);
     const passive = card.effects.find(isPassive);
-    let effects = card.effects.filter((effect) => !isPassive(effect) && !isAfterBattle(effect));
+    const entry = card.effects.find(isEntry);
+    let effects = card.effects.filter((effect) => !isPassive(effect) && !isAfterBattle(effect) && !isEntry(effect));
     // The strongest effect in battle is the one an effect-level lock waits for.
     const waiting = card.costs.filter(isUnlock).filter((cost) => cost.level > level);
     let lockedUntilLevel;
@@ -79,7 +80,7 @@ export function specOf(id, card, level = Number.MAX_SAFE_INTEGER) {
         name: card.name,
         color: card.color,
         rarity: card.rarity,
-        kind: card.art ? 'paradox-art' : passive ? 'passive' : 'active',
+        kind: entry ? 'entry' : card.art ? 'paradox-art' : passive ? 'passive' : 'active',
         consumable: costs.usedUp,
         energyCost: costs.energy,
         massCost: costs.mass,
@@ -94,6 +95,7 @@ export function specOf(id, card, level = Number.MAX_SAFE_INTEGER) {
         effects,
         repeats: card.repeats ?? null,
         passive: passive?.passive ?? null,
+        entry: entry ? { plan: entry.plan } : null,
         burn: null,
         ...(lockedUntilLevel !== undefined ? { lockedUntilLevel } : {}),
         ...(weak ? { weakUntilLevel: { level: weak.level, permille: weak.permille } } : {}),

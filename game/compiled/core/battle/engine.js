@@ -1,5 +1,5 @@
-import { UNIT, distance3D, effectiveRange, energyCostOf, eyeOf, isTowerAction, isPlayableTick, levelOf, requirementsMet, successRoll, visionWarped, barrenBlocksCard, rollPermille, runTimeline, } from './sim.js';
-import { entryTerrain } from './entry.js';
+import { UNIT, combatDistance, entryPlacements, hasSightOf, effectiveRange, energyCostOf, eyeOf, isTowerAction, isPlayableTick, levelOf, requirementsMet, successRoll, visionWarped, barrenBlocksCard, rollPermille, runTimeline, } from './sim.js';
+import { arenaTerrain } from './entry.js';
 function stepFighter(fighter, tick) {
     return {
         x: fighter.x,
@@ -96,6 +96,8 @@ export class Battle {
     #strictLead;
     /** Whether a side has spent its free check-response play. */
     #freeCheckUsed = [false, false];
+    /** Cards the bot must not place for a side after handOver (UI lock). */
+    #lockedForBot = [null, null];
     /** Lazily cached resource projection, one entry per timeline step. */
     #stepCache = [];
     #stepCacheSim = null;
@@ -103,8 +105,7 @@ export class Battle {
     #lastTrial = null;
     constructor(setup, cards, options = {}) {
         this.setup = setup;
-        const terrain = setup.terrain ?? (setup.entry === undefined ? undefined : entryTerrain(setup.entry));
-        this.ctx = { cards, setup, ...(terrain === undefined ? {} : { terrain }) };
+        this.ctx = { cards, setup, terrain: setup.terrain ?? arenaTerrain(setup.environment, entryPlacements(setup, cards)) };
         this.#maxRevisions = options.maxRevisions ?? 200;
         // `auto` lets a computer player answer any check. `full` also checks
         // every tick of the timeline, which a handed-over fighter uses. `unique`
@@ -139,6 +140,36 @@ export class Battle {
     /** The world as it stands now. */
     get state() {
         return this.#sim.states[this.now];
+    }
+    /**
+     * How a card stands toward a fighter on some tick of the current timeline,
+     * judged with the reach and sight rules the simulation applies when a card
+     * resolves. It lets the player see what a card already in flight will do,
+     * including the other fighter's: whether its target is within reach, and
+     * whether that target can be seen. Either answer is null when the rule does
+     * not apply to the card.
+     */
+    prospectOf(side, targetSide, cardId, tick) {
+        const spec = this.ctx.cards.get(cardId);
+        if (!spec || !Number.isInteger(tick) || tick < 0)
+            return { withinReach: null, sight: null };
+        const last = this.#sim.states.length - 1;
+        const state = this.#sim.states[Math.min(tick, last)];
+        const caster = state.fighters[side];
+        const target = state.fighters[targetSide];
+        const reach = effectiveRange(caster, spec, tick);
+        const withinReach = reach === null ? null : combatDistance(caster, target) <= reach * UNIT + Math.max(0, caster.y - target.y);
+        let sight = null;
+        if (spec.needsVisibility) {
+            const reveals = spec.effects.some((effect) => effect.kind === 'mark' || (effect.kind === 'add-marker' && effect.reveal === true));
+            if (target.hiddenTicks > 0 && !reveals)
+                sight = 'hidden';
+            else if (visionWarped(state, caster, target, tick))
+                sight = 'warped';
+            else
+                sight = hasSightOf(caster, target, state.terrain) ? 'clear' : 'blocked';
+        }
+        return { withinReach, sight };
     }
     /** The state on any tick of the current timeline, without changing the battle. */
     stateAt(tick) {
@@ -257,7 +288,9 @@ export class Battle {
     /**
      * Cheap refusal check on one tick without rebuilding the timeline. Returns
      * null when the card is provisionally playable; the engine still runs the
-     * full trial inside place(). Never scans other ticks.
+     * full trial inside place(). Never scans other ticks. A null result is not
+     * a promise that place() accepts: use canPlace() for any status shown to the
+     * player as playable.
      */
     quickCanPlace(side, cardId, tick, ignoreCheck = false) {
         return this.#placementProblem(side, cardId, tick, ignoreCheck, true);
@@ -273,6 +306,9 @@ export class Battle {
         if (!this.setup.fighters[side]?.loadout.includes(cardId))
             return 'the fighter does not carry this card';
         // A card can be locked until it reaches a level. That is one of its costs.
+        // An entry card has already resolved before the first tick.
+        if (spec.kind === 'entry')
+            return 'an entry card reshapes the arena before the battle starts; it is never placed';
         if (spec.lockedUntilLevel !== undefined && levelOf(this.ctx, side, cardId) < spec.lockedUntilLevel) {
             return `this card unlocks at level ${spec.lockedUntilLevel}`;
         }
@@ -375,7 +411,7 @@ export class Battle {
         if (spec.kind !== 'passive' && barrenBlocksCard(state, fighter, spec, tick))
             return 'a barren zone disables that ability on that tick';
         const reach = effectiveRange(fighter, spec, tick);
-        if (reach !== null && !target.dead && distance3D(fighter, target) > reach * UNIT + Math.max(0, fighter.y - target.y)) {
+        if (reach !== null && !target.dead && combatDistance(fighter, target) > reach * UNIT + Math.max(0, fighter.y - target.y)) {
             return 'the target will be out of range on that tick';
         }
         const reveals = spec.effects.some((effect) => effect.kind === 'mark' || (effect.kind === 'add-marker' && effect.reveal === true));
@@ -383,7 +419,7 @@ export class Battle {
             return 'the target will be hidden on that tick';
         if (spec.needsVisibility && visionWarped(state, fighter, target, tick))
             return 'warped vision hides the target on that tick';
-        if (spec.needsVisibility && !state.terrain.lineOfSight(eyeOf(fighter), eyeOf(target))) {
+        if (spec.needsVisibility && !hasSightOf(fighter, target, state.terrain)) {
             return 'solid terrain will block line of sight';
         }
         if (!requirementsMet(this.ctx, state, { seq: this.#seq, owner: side, cardId, tick, placedAt: this.now, burn: null }, spec, tick)) {
@@ -402,10 +438,18 @@ export class Battle {
      * engine answers this fighter's checks automatically and settles any check
      * already open.
      */
-    handOver(side) {
+    handOver(side, locked = []) {
         this.#checkModes[side] = 'full';
+        this.lockCards(side, locked);
         if (!this.over)
             this.#settle();
+    }
+    /** Reserve cards for a side during bot placement and automatic check/paradox answers. */
+    lockCards(side, locked) {
+        this.#lockedForBot[side] = new Set(locked);
+    }
+    #botLocked(side, cardId) {
+        return this.#lockedForBot[side]?.has(cardId) === true;
     }
     /** Place a card. Returns null on success, otherwise the reason for refusal. */
     place(side, cardId, tick) {
@@ -551,7 +595,7 @@ export class Battle {
         if (!open)
             return false;
         const side = open.owner;
-        const art = (this.setup.fighters[side]?.loadout ?? []).find((id) => this.ctx.cards.get(id)?.kind === 'paradox-art');
+        const art = (this.setup.fighters[side]?.loadout ?? []).find((id) => !this.#botLocked(side, id) && this.ctx.cards.get(id)?.kind === 'paradox-art');
         if (art) {
             // The art may still be placed on a tick just ahead, for example when its target is about to come in range.
             const latest = Math.min(this.setup.durationTicks - 1, this.now + 12);
@@ -607,6 +651,8 @@ export class Battle {
         const loadout = this.setup.fighters[victim]?.loadout ?? [];
         const answers = [];
         for (const cardId of loadout) {
+            if (this.#botLocked(victim, cardId))
+                continue;
             const spec = this.ctx.cards.get(cardId);
             if (!spec)
                 continue;
@@ -656,7 +702,7 @@ export class Battle {
                     return worth.length - i;
             return 0;
         };
-        const ordered = [...loadout].sort((a, b) => priority(b) - priority(a));
+        const ordered = loadout.filter((cardId) => !this.#botLocked(victim, cardId)).sort((a, b) => priority(b) - priority(a));
         const tried = new Set();
         const tryTick = (cardId, tick) => {
             if (tick < 0 || tick >= death)
@@ -701,7 +747,7 @@ export class Battle {
         if (fighter.freeCheckPlays <= 0)
             return false;
         const loadout = this.setup.fighters[victim]?.loadout ?? [];
-        const best = [...loadout].sort((a, b) => {
+        const best = loadout.filter((cardId) => !this.#botLocked(victim, cardId)).sort((a, b) => {
             const damage = (id) => Math.max(0, ...(this.ctx.cards.get(id)?.effects ?? []).filter((effect) => effect.kind === 'damage').map((effect) => effect.amount));
             return damage(b) - damage(a);
         });
@@ -752,12 +798,12 @@ export class Battle {
             const reach = effectiveRange(caster, spec, t);
             if (reach !== null &&
                 !target.dead &&
-                distance3D(caster, target) > reach * UNIT + Math.max(0, caster.y - target.y)) {
+                combatDistance(caster, target) > reach * UNIT + Math.max(0, caster.y - target.y)) {
                 return 'the target is out of range during this card\'s lead';
             }
             if (spec.needsVisibility && target.hiddenTicks > 0)
                 return 'the target is hidden during the lead';
-            if (spec.needsVisibility && !state.terrain.lineOfSight(eyeOf(caster), eyeOf(target))) {
+            if (spec.needsVisibility && !hasSightOf(caster, target, state.terrain)) {
                 return 'line of sight is lost during the lead';
             }
             if (t >= caster.freeCardsUntil && !(spec.kind === 'paradox-art' && caster.freeParadoxArt)) {
@@ -781,9 +827,11 @@ export class Battle {
      * Find a card placement that puts the opponent in check. Used by computer
      * players once time has stopped. Returns null if there is none.
      */
-    findCheck(attacker) {
+    findCheck(attacker, locked) {
         const opponent = (1 - attacker);
         for (const cardId of this.setup.fighters[attacker]?.loadout ?? []) {
+            if (locked?.has(cardId) === true)
+                continue;
             const spec = this.ctx.cards.get(cardId);
             if (!spec || !spec.effects.some((effect) => effect.kind === 'damage'))
                 continue;

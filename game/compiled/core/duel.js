@@ -3,7 +3,8 @@ import { ARCHETYPE_OF_COLOR, wheelModifier } from './wheel.js';
 import { Battle } from './battle/engine.js';
 import { BattleBots } from './battle/bots.js';
 import { specOf } from './card/to-spec.js';
-import { SOUL_START } from './battle/sim.js';
+import { fighterCarry } from './battle/sim.js';
+import { ENVIRONMENTS } from './battle/entry.js';
 import { pickStyle } from './balance/direct.js';
 /** Ticks in a duel fought with the temporal battle. */
 const DUEL_TICKS = 300;
@@ -12,9 +13,11 @@ const DUEL_STEPS = 3000;
 /**
  * A duel fought with the temporal battle.
  *
- * Every card the player holds is in the duel, at the card's own level. The
- * character's signature actions are in it too: they come with the character.
- * Computer players place every card.
+ * Every card the player holds on the bench is in the duel, at the card's own
+ * level. Signature actions are ordinary starting bench cards now, so they are
+ * present only while the player still holds them. An entry card on the bench
+ * reshapes the arena before the first tick; the player keeps it until it leaves
+ * the bench. Computer players place every card they can.
  *
  * Which cards were played is reported. The match then applies what they cost
  * and do once the duel is over.
@@ -23,24 +26,19 @@ const DUEL_STEPS = 3000;
  */
 export function duelSetup(attacker, defender, content, options = {}) {
     const cards = new Map();
+    const compositions = new Map();
     const cardLevels = {};
-    const fighter = (player) => {
+    const fighter = (player, role) => {
         const loadout = [];
         for (const unit of player.bench) {
             const id = `c${unit.id}`;
             cardLevels[id] = unit.level;
             cards.set(id, specOf(id, unit.card, unit.level));
-            loadout.push(id);
-        }
-        // Signature actions are as strong as the player's best card.
-        const best = Math.max(1, ...player.bench.map((unit) => unit.level));
-        for (const action of content.signatureOf(player.characterId)) {
-            const id = `s:${action.id}`;
-            cardLevels[id] = best;
-            cards.set(id, specOf(id, action, best));
+            compositions.set(id, unit.card);
             loadout.push(id);
         }
         const body = content.character(player.characterId).body;
+        const carried = options.carry?.[role];
         return {
             characterId: player.characterId,
             level: 1,
@@ -48,37 +46,55 @@ export function duelSetup(attacker, defender, content, options = {}) {
             cardLevels,
             maxHealth: (body?.health ?? 300) + player.maxHealthBonus,
             maxEnergy: (body?.energy ?? 100) + player.maxEnergyBonus,
-            ...(options.entry ? { startingSoul: SOUL_START - 1 } : {}),
             ...(body === undefined ? {} : { body }),
+            ...(carried === undefined ? {} : { carry: carried }),
         };
     };
-    const entry = options.entry
-        ? [
-            content.character(attacker.characterId).primary,
-            content.character(defender.characterId).primary,
-        ]
-        : undefined;
     return {
         setup: {
             durationTicks: DUEL_TICKS,
-            fighters: [fighter(attacker), fighter(defender)],
-            ...(entry === undefined ? {} : { entry }),
+            fighters: [fighter(attacker, 'attacker'), fighter(defender, 'defender')],
+            // The piece of the Tower the duel is fought on. A bench entry card reshapes it.
+            environment: options.environment ?? ENVIRONMENTS[0]?.id ?? 'floor-slab',
         },
         cards,
+        compositions,
     };
 }
-export const temporalDuel = (attacker, defender, content, rng) => fightDuel(attacker, defender, content, rng, ['balanced', 'balanced']);
+export function temporalDuel(attacker, defender, content, rng, carry, locks) {
+    return fightDuel(attacker, defender, content, rng, ['balanced', 'balanced'], undefined, carry, locks);
+}
 /** A duel in which each fighter plays the archetype of its primary colour. */
-export const archetypeTemporalDuel = (attacker, defender, content, rng) => fightDuel(attacker, defender, content, rng, ['balanced', 'balanced'], [
-    ARCHETYPE_OF_COLOR[content.character(attacker.characterId).primary],
-    ARCHETYPE_OF_COLOR[content.character(defender.characterId).primary],
-], true);
-function fightDuel(attacker, defender, content, rng, styles, archetypes, entry = false) {
-    const { setup, cards } = duelSetup(attacker, defender, content, { entry });
+export const archetypeTemporalDuel = (attacker, defender, content, rng, carry) => {
+    const attackerCharacter = content.character(attacker.characterId);
+    const defenderCharacter = content.character(defender.characterId);
+    const archetypes = attackerCharacter.colorless === true || defenderCharacter.colorless === true
+        ? undefined
+        : [ARCHETYPE_OF_COLOR[attackerCharacter.primary], ARCHETYPE_OF_COLOR[defenderCharacter.primary]];
+    return fightDuel(attacker, defender, content, rng, ['balanced', 'balanced'], archetypes, carry);
+};
+function fightDuel(attacker, defender, content, rng, styles, archetypes, carry, locks) {
+    const { setup, cards } = duelSetup(attacker, defender, content, {
+        environment: ENVIRONMENTS[rng.intBelow(ENVIRONMENTS.length)]?.id ?? 'floor-slab',
+        ...(carry === undefined ? {} : { carry }),
+    });
     const battle = new Battle(setup, cards);
+    const reserved = [];
+    if (locks !== undefined) {
+        for (const side of [0, 1]) {
+            const sideLocks = locks[side] ?? [];
+            if (sideLocks.length === 0)
+                continue;
+            battle.lockCards(side, sideLocks);
+            reserved.push(...sideLocks);
+        }
+    }
     const bots = new BattleBots(cards, { styles, ...(archetypes === undefined ? {} : { archetypes }), rng });
     for (let steps = 0; !battle.over && steps < DUEL_STEPS; steps++) {
-        bots.act(battle);
+        if (reserved.length > 0)
+            bots.act(battle, undefined, reserved);
+        else
+            bots.act(battle);
         battle.advance();
     }
     // A drawn duel goes to the defender: the attacker failed to checkmate them.
@@ -107,6 +123,10 @@ function fightDuel(attacker, defender, content, rng, styles, archetypes, entry =
         defenderPower: battle.fighter(1).health,
         reason,
         played,
+        carry: {
+            attacker: fighterCarry(battle.fighter(0)),
+            defender: fighterCarry(battle.fighter(1)),
+        },
         battle: {
             setup,
             cards: Object.fromEntries(cards),
@@ -127,9 +147,11 @@ function fightDuel(attacker, defender, content, rng, styles, archetypes, entry =
  * nothing acts after the duel. `temporalDuel` is the designed combat.
  */
 export const skirmishDuel = (attacker, defender, content, rng) => {
-    const attackArchetype = ARCHETYPE_OF_COLOR[content.character(attacker.characterId).primary];
-    const defendArchetype = ARCHETYPE_OF_COLOR[content.character(defender.characterId).primary];
-    const edge = wheelModifier(attackArchetype, defendArchetype);
+    const attackerCharacter = content.character(attacker.characterId);
+    const defenderCharacter = content.character(defender.characterId);
+    const attackArchetype = ARCHETYPE_OF_COLOR[attackerCharacter.primary];
+    const defendArchetype = ARCHETYPE_OF_COLOR[defenderCharacter.primary];
+    const edge = attackerCharacter.colorless === true || defenderCharacter.colorless === true ? 0 : wheelModifier(attackArchetype, defendArchetype);
     const attackerPower = loadoutPower(attacker, content);
     const defenderPower = loadoutPower(defender, content);
     const attackScore = attackerPower * (1000 + edge) * (850 + rng.intBelow(301));

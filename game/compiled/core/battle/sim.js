@@ -1,5 +1,5 @@
 import { Terrain } from './terrain.js';
-import { entryTerrain } from './entry.js';
+import { arenaTerrain } from './entry.js';
 /** Positions are stored in sixteenths of a unit so that movement stays on whole numbers. */
 export const UNIT = 16;
 /** The arena is a square from 0 to this many units on each side. */
@@ -44,6 +44,48 @@ export function distance3D(a, b) {
     const dz = a.z - b.z;
     return isqrt(dx * dx + dy * dy + dz * dz);
 }
+/**
+ * Distance from an attacker to its target, measured the way that attacker
+ * moves. A fighter whose passive wraps around the arena edges reaches across
+ * them too: its range is measured across the wrapped edge, not straight across
+ * the empty square. Everyone else measures straight.
+ */
+export function combatDistance(caster, target) {
+    const rawX = target.x - caster.x;
+    const rawZ = target.z - caster.z;
+    const dx = caster.wrapAround === true ? wrapDelta(rawX) : rawX;
+    const dz = caster.wrapAround === true ? wrapDelta(rawZ) : rawZ;
+    const dy = target.y - caster.y;
+    return isqrt(dx * dx + dy * dy + dz * dz);
+}
+/**
+ * Whether the caster can see its target. A wrapping fighter sees along the
+ * wrapped shortest line, around the arena edges; everyone else sees straight.
+ */
+export function hasSightOf(caster, target, terrain) {
+    const from = eyeOf(caster);
+    const to = eyeOf(target);
+    if (caster.wrapAround !== true)
+        return terrain.lineOfSight(from, to);
+    const ceiling = (terrain.highestSolidY + 1) * UNIT;
+    if (from.y >= ceiling && to.y >= ceiling)
+        return true;
+    const dx = wrapDelta(to.x - from.x);
+    const dy = to.y - from.y;
+    const dz = wrapDelta(to.z - from.z);
+    const length = isqrt(dx * dx + dy * dy + dz * dz);
+    if (length === 0)
+        return true;
+    const steps = Math.max(1, Math.floor(length / (UNIT / 2)));
+    for (let i = 1; i < steps; i++) {
+        const x = wrapCoord(from.x + Math.floor((dx * i) / steps));
+        const y = from.y + Math.floor((dy * i) / steps);
+        const z = wrapCoord(from.z + Math.floor((dz * i) / steps));
+        if (terrain.solidAtPoint({ x, y, z }))
+            return false;
+    }
+    return true;
+}
 function massSource(caster, target, spec) {
     let area = 0;
     for (const effect of spec.effects) {
@@ -86,7 +128,6 @@ const PATROL_POINTS = [
     { x: 80, z: 80 },
     { x: 20, z: 80 },
 ];
-const DEFAULT_TERRAIN = Terrain.flat('earth', 20);
 /**
  * Recompute everything a fighter's bench passives contribute. A crippled card
  * is skipped, so disabling it also removes its passive.
@@ -430,10 +471,11 @@ function createConstruct(state, owner, spec, origin, tick, level, scalePermille 
         chromaBoostUntil: 0,
         brightnessBoostPermille: 0,
         brightnessBoostUntil: 0,
+        clone: null,
     };
     // Owle's Glitch in the Machine: once Owle has died, a newly spawned entity
     // may instead come out as an Owle clone retaining the stats it spawned with.
-    if (construct.tag !== 'owle-clone') {
+    if (construct.tag !== 'owle-clone' && construct.tag !== 'trale-clone') {
         for (const fighter of state.fighters) {
             if (fighter.glitchCloneChancePermille <= 0)
                 continue;
@@ -551,6 +593,18 @@ function destroyConstruct(ctx, state, construct, tick, sourceSide) {
     const index = state.constructs.indexOf(construct);
     if (index < 0)
         return;
+    // A Trale clone with Persistence survives one lethal blow at 1 health and
+    // sharpens its Mimic chance to 100% for the halved span.
+    if (construct.tag === 'trale-clone' && construct.clone && construct.clone.persistenceWindowTicks > 0 && !construct.spent) {
+        construct.spent = true;
+        construct.health = 1;
+        construct.clone.mimicBoostUntil = tick + construct.clone.persistenceWindowTicks;
+        addHook(state, construct.owner, 'time-clone-persistence', 'Trale clone persisted at 1 health', tick, {
+            ticks: construct.clone.persistenceWindowTicks,
+            data: { persistenceWindowTicks: construct.clone.persistenceWindowTicks },
+        });
+        return;
+    }
     state.constructs.splice(index, 1);
     const owner = state.fighters[construct.owner];
     const point = { x: construct.x, z: construct.z };
@@ -1483,7 +1537,7 @@ export function refreshPassiveState(ctx, fighter, state) {
     fighter.unstoppable = unstoppable;
     fighter.glitchCloneChancePermille = glitchChance;
 }
-export function initialState(ctx, terrain = ctx.setup.terrain ?? DEFAULT_TERRAIN, terrainOwned = false) {
+export function initialState(ctx, terrain = ctx.setup.terrain ?? arenaTerrain(ctx.setup.environment, entryPlacements(ctx.setup, ctx.cards)), terrainOwned = false) {
     const spots = [
         { x: 30 * UNIT, z: 50 * UNIT },
         { x: 70 * UNIT, z: 50 * UNIT },
@@ -1511,15 +1565,61 @@ export function initialState(ctx, terrain = ctx.setup.terrain ?? DEFAULT_TERRAIN
     // A passive card works from the bench: it is part of its fighter from spawn,
     // not something that starts only once the card is played. A crippled card
     // loses its passive, so the state is recomputed from the loadout.
-    for (const fighter of state.fighters) {
+    for (let index = 0; index < state.fighters.length; index++) {
+        const fighter = state.fighters[index];
+        const setup = ctx.setup.fighters[index];
         refreshPassiveState(ctx, fighter, state);
-        // A battle starts at full health.
+        // A fresh battle starts at full health; a rollover duel applies its carry below.
         fighter.health = fighter.maxHealth;
+        if (setup.carry !== undefined)
+            applyFighterCarry(fighter, setup.carry);
+        // An entry card has already reshaped the arena by now. It is paid for
+        // from the fighter's Soul at entry, every duel it is carried into.
+        for (const cardId of setup.loadout) {
+            const entry = ctx.cards.get(cardId)?.entry;
+            if (entry === undefined || entry === null)
+                continue;
+            fighter.soul = Math.max(0, fighter.soul - (ctx.cards.get(cardId)?.soulCost ?? 0));
+        }
     }
     // Passive-granted fields and anchor structures exist from spawn.
     for (const fighter of state.fighters)
         initPassiveFieldStructures(ctx, state, fighter);
     return state;
+}
+function applyFighterCarry(fighter, carry) {
+    fighter.health = Math.max(1, Math.min(fighter.maxHealth, carry.health));
+    fighter.energy = Math.max(0, Math.min(fighter.maxEnergy, carry.energy));
+    fighter.mass = Math.max(0, carry.mass);
+    fighter.soul = Math.max(0, Math.min(fighter.maxSoul, carry.soul));
+    fighter.chromaticMass = Math.max(0, Math.min(fighter.maxChromaticMass, carry.chromaticMass));
+    fighter.chroma = Math.max(0, Math.min(fighter.maxChroma, carry.chroma));
+}
+/**
+ * The entry cards in the two loadouts, in the order they reshape the arena:
+ * the fighter on side 0 first, then the fighter on side 1, each in loadout order.
+ */
+export function entryPlacements(setup, cards) {
+    const placements = [];
+    for (const owner of [0, 1]) {
+        for (const cardId of setup.fighters[owner]?.loadout ?? []) {
+            const entry = cards.get(cardId)?.entry;
+            if (entry)
+                placements.push({ owner, plan: entry.plan });
+        }
+    }
+    return placements;
+}
+/** Snapshot the resources that roll over between duels in one combat round. */
+export function fighterCarry(fighter) {
+    return {
+        health: fighter.health,
+        energy: fighter.energy,
+        mass: fighter.mass,
+        soul: fighter.soul,
+        chromaticMass: fighter.chromaticMass,
+        chroma: fighter.chroma,
+    };
 }
 function makeFighter(id, setup, at, terrain) {
     const stats = { ...DEFAULT_CHARACTER, ...(CHARACTERS[setup.characterId] ?? {}), ...(setup.body ?? {}) };
@@ -1673,11 +1773,98 @@ function speedOn(ctx, fighter, tick, state) {
     const slow = Math.max(tick < fighter.slowUntil ? fighter.slowPermille : 0, fieldSlowPermille(state, fighter, tick));
     return Math.max(1, Math.floor((fighter.speed * (1000 + bonus) * (1000 - slow)) / 1_000_000));
 }
+/** Find every Let's Try Again! effect that actually resolved. */
+function findTimeCloneTriggers(ctx, timeline, simulation) {
+    const bySeq = new Map(timeline.map((placed) => [placed.seq, placed]));
+    const triggers = [];
+    for (const outcome of simulation.outcomes) {
+        if (outcome.result !== 'resolved')
+            continue;
+        const placed = bySeq.get(outcome.seq);
+        if (!placed || placed.cardId === null)
+            continue;
+        const spec = ctx.cards.get(placed.cardId);
+        if (!spec)
+            continue;
+        const effect = spec.effects.find((candidate) => candidate.kind === 'card-hook' && candidate.hook === 'time-clone');
+        if (effect)
+            triggers.push({ owner: placed.owner, placed, cardId: placed.cardId, effect });
+    }
+    return triggers;
+}
+function hashText(text) {
+    let hash = 2166136261;
+    for (let i = 0; i < text.length; i++) {
+        hash ^= text.charCodeAt(i);
+        hash = Math.imul(hash, 16777619);
+    }
+    return hash >>> 0;
+}
+function timeClonePlan(ctx, simulation, trigger) {
+    const data = trigger.effect.data ?? {};
+    const number = (key, fallback) => {
+        const value = Number(data[key]);
+        return Number.isFinite(value) ? Math.max(0, Math.floor(value)) : fallback;
+    };
+    const retainPermille = number('retainPermille', 250);
+    const maxHealthPermille = number('maxHealthPermille', 500);
+    const mimicPermille = number('mimicPermille', 500);
+    const persistencePermille = number('persistencePermille', 500);
+    const spawnTick = number('spawnTick', 1);
+    const final = simulation.states[simulation.states.length - 1];
+    const owner = trigger.owner;
+    const fighter = final?.fighters[owner];
+    if (!fighter)
+        return null;
+    const loadout = ctx.setup.fighters[owner]?.loadout ?? [];
+    const cards = [];
+    for (const id of loadout) {
+        if (id === trigger.cardId)
+            continue;
+        if (fighter.used.includes(id) || fighter.sacrificed.includes(id))
+            continue;
+        if (hashText(`${id}:${owner}:${trigger.placed.seq}`) % 1000 < retainPermille)
+            cards.push(id);
+    }
+    let mimicBase = 0;
+    let persistenceBase = 0;
+    for (const entry of passiveCards(ctx, fighter)) {
+        if (entry.passive.mimicChancePermille)
+            mimicBase = Math.max(mimicBase, entry.passive.mimicChancePermille);
+        if (entry.passive.persistence) {
+            persistenceBase = Math.max(persistenceBase, entry.passive.persistence.windowTicks);
+        }
+    }
+    return {
+        owner,
+        spawnTick,
+        triggerSeq: trigger.placed.seq,
+        sourceCard: trigger.cardId,
+        cards,
+        maxHealthPermille,
+        mimicChancePermille: Math.floor((mimicBase * mimicPermille) / 1000),
+        persistenceWindowTicks: Math.floor((persistenceBase * persistencePermille) / 1000),
+    };
+}
 /** Rebuild the whole battle from the first tick. */
 export function runTimeline(ctx, timeline) {
-    const baseTerrain = ctx.terrain ?? ctx.setup.terrain ?? (ctx.setup.entry === undefined ? DEFAULT_TERRAIN : entryTerrain(ctx.setup.entry));
-    const hasTerrain = ctx.terrain !== undefined || ctx.setup.terrain !== undefined || ctx.setup.entry !== undefined;
-    const needsTerrain = hasTerrain && timeline.some((placed) => {
+    const first = simulateTimeline(ctx, timeline);
+    const triggers = findTimeCloneTriggers(ctx, timeline, first);
+    if (triggers.length === 0)
+        return first;
+    const plans = triggers
+        .map((trigger) => timeClonePlan(ctx, first, trigger))
+        .filter((plan) => plan !== null);
+    if (plans.length === 0)
+        return first;
+    const second = simulateTimeline(ctx, timeline, plans);
+    // Only keep the clone pass when every trigger still resolves with its clone.
+    const resolved = new Set(second.outcomes.filter((outcome) => outcome.result === 'resolved').map((outcome) => outcome.seq));
+    return plans.every((plan) => resolved.has(plan.triggerSeq)) ? second : first;
+}
+function simulateTimeline(ctx, timeline, clonePlans) {
+    const baseTerrain = ctx.terrain ?? ctx.setup.terrain ?? arenaTerrain(ctx.setup.environment, entryPlacements(ctx.setup, ctx.cards));
+    const needsTerrain = timeline.some((placed) => {
         const spec = placed.cardId === null ? undefined : ctx.cards.get(placed.cardId);
         if (spec === undefined)
             return false;
@@ -1710,6 +1897,10 @@ export function runTimeline(ctx, timeline) {
         next.terrainOwned = false;
         next.tick = t + 1;
         next.certain = [firstAct[0] <= t, firstAct[1] <= t];
+        for (const plan of clonePlans ?? []) {
+            if (t === Math.max(0, plan.spawnTick - 1))
+                spawnTraleClone(ctx, next, plan, t);
+        }
         // Cards due on a tick are worked out together. Each is checked against the
         // world as it stands at the start of the tick, and paid for in the order it
         // was placed. Only then do they all take effect.
@@ -1730,8 +1921,19 @@ export function runTimeline(ctx, timeline) {
                 // trigger, carried forward at every later timeline point.
                 next.fighters[entry.outcome.owner].paradoxExposure += 10;
             }
-            if (entry.outcome.result === 'resolved')
+            if (entry.outcome.result === 'resolved') {
                 entry.outcome.damage = applyCard(ctx, entry.card, next, delayed);
+                if (clonePlans && clonePlans.some((plan) => plan.owner === entry.card.placed.owner)) {
+                    const scale = entry.card.spec.repeats
+                        ? entry.card.spec.repeats.scalesPermille[entry.card.index]
+                        : 1000;
+                    entry.outcome.damage += echoTimeCloneCard(ctx, next, entry.card, t, scale);
+                }
+                // Mimic collection happens after the echo, so a card mimicked on this
+                // play is only echoed on a later play of the same card.
+                if (!entry.card.spec.consumable)
+                    collectTimeCloneMimic(ctx, next, entry.card.spec, entry.card.placed.seq, t);
+            }
         }
         // Effects that a card set to happen later.
         for (const pending of delayed) {
@@ -1781,6 +1983,173 @@ export function runTimeline(ctx, timeline) {
         states.push(next);
     }
     return { states, outcomes, payments };
+}
+function randomClonePosition(state, plan) {
+    const owner = state.fighters[plan.owner];
+    const foe = state.fighters[(1 - plan.owner)];
+    for (let attempt = 0; attempt < 32; attempt++) {
+        const rx = rollPermille(plan.triggerSeq * 31 + plan.owner * 17 + 3, plan.spawnTick + attempt, 1000);
+        const rz = rollPermille(plan.triggerSeq * 47 + plan.owner * 29 + 13, plan.spawnTick + attempt * 3, 1000);
+        const cx = 12 + Math.floor((rx * (ARENA_UNITS - 24)) / 1000);
+        const cz = 12 + Math.floor((rz * (ARENA_UNITS - 24)) / 1000);
+        const x = cx * UNIT + Math.floor(UNIT / 2);
+        const z = cz * UNIT + Math.floor(UNIT / 2);
+        const y = state.terrain.surfaceY(cx, cz);
+        if (y < 0)
+            continue;
+        const point = { x, y, z };
+        if (distanceSquared(point, owner) < (12 * UNIT) ** 2)
+            continue;
+        if (foe && !foe.dead && distanceSquared(point, foe) < (8 * UNIT) ** 2)
+            continue;
+        return point;
+    }
+    const sideX = plan.owner === 0 ? ARENA_UNITS - 15 : 15;
+    const y = state.terrain.surfaceY(sideX, 25);
+    return { x: sideX * UNIT, y: y < 0 ? 0 : y, z: 25 * UNIT };
+}
+function spawnTraleClone(ctx, state, plan, tick) {
+    const owner = state.fighters[plan.owner];
+    if (!owner || owner.dead)
+        return;
+    const at = randomClonePosition(state, plan);
+    const spec = {
+        tag: 'trale-clone',
+        at: 'caster',
+        healthPerLevel: 1,
+        radiusUnits: 1,
+        mobile: true,
+        moveSpeedPermille: 550,
+        ethereal: true,
+    };
+    const clone = createConstruct(state, plan.owner, spec, at, tick, 1, 1000);
+    const maxHealth = Math.max(1, Math.floor((owner.maxHealth * plan.maxHealthPermille) / 1000));
+    clone.health = maxHealth;
+    clone.maxHealth = maxHealth;
+    clone.initialMaxHealth = maxHealth;
+    clone.clone = {
+        cards: [...plan.cards],
+        mimicChancePermille: plan.mimicChancePermille,
+        persistenceWindowTicks: plan.persistenceWindowTicks,
+        mimicBoostUntil: 0,
+        spawnTick: plan.spawnTick,
+        sourceCard: plan.sourceCard,
+    };
+    addHook(state, plan.owner, 'time-clone-spawned', `Trale clone awakened on timestep ${plan.spawnTick} with ${plan.cards.length} retained card${plan.cards.length === 1 ? '' : 's'}`, tick, {
+        card: plan.sourceCard,
+        data: {
+            cards: plan.cards.join(','),
+            maxHealth,
+            mimicChancePermille: plan.mimicChancePermille,
+            persistenceWindowTicks: plan.persistenceWindowTicks,
+            x: clone.x,
+            z: clone.z,
+        },
+    });
+}
+/**
+ * A Trale clone echoes a retained card when Trale resolves it. It acts from
+ * its own random position with its own half-health body, so range and line of
+ * sight are checked against the clone. The effect is executed through a
+ * temporary caster proxy so the original Trale's body and resources are not
+ * touched or charged twice.
+ */
+function echoTimeCloneCard(ctx, state, card, tick, scale) {
+    const spec = card.spec;
+    const owner = card.placed.owner;
+    const cardId = spec.id;
+    let dealt = 0;
+    for (const clone of [...state.constructs]) {
+        if (clone.owner !== owner || clone.tag !== 'trale-clone' || clone.health <= 0 || clone.clone === null)
+            continue;
+        if (!clone.clone.cards.includes(cardId))
+            continue;
+        if (!state.constructs.includes(clone))
+            continue;
+        const target = state.fighters[(1 - owner)];
+        if (target.dead)
+            continue;
+        const realCaster = state.fighters[owner];
+        const proxy = cloneFighter(realCaster);
+        proxy.id = owner;
+        proxy.x = clone.x;
+        proxy.y = clone.y;
+        proxy.z = clone.z;
+        proxy.dead = false;
+        proxy.loadout = [...clone.clone.cards];
+        proxy.copiedPassiveIds = [];
+        proxy.disabled = [];
+        proxy.sacrificed = [];
+        proxy.used = [];
+        proxy.cooldowns = {};
+        proxy.markers = {};
+        proxy.energy = Math.max(proxy.energy, 100);
+        proxy.energyRegen = Math.max(proxy.energyRegen, 1);
+        refreshPassiveState(ctx, proxy, state);
+        proxy.baseMaxHealth = clone.maxHealth;
+        proxy.maxHealth = clone.maxHealth;
+        proxy.health = clone.health;
+        if (spec.rangeUnits !== null) {
+            const reach = spec.rangeUnits * UNIT + Math.max(0, proxy.y - target.y);
+            if (combatDistance(proxy, target) > reach)
+                continue;
+        }
+        if (spec.needsVisibility) {
+            const reveals = spec.effects.some((effect) => effect.kind === 'mark' || (effect.kind === 'add-marker' && effect.reveal === true));
+            if (target.hiddenTicks > 0 && !reveals)
+                continue;
+            if (visionWarped(state, proxy, target, tick))
+                continue;
+            if (!hasSightOf(proxy, target, state.terrain))
+                continue;
+        }
+        const level = levelOf(ctx, owner, cardId);
+        addHook(state, owner, 'time-clone-echo', `Trale clone echoed ${spec.name}`, tick, {
+            card: cardId,
+            data: { clone: clone.id },
+        });
+        state.fighters[owner] = proxy;
+        try {
+            for (const effect of spec.effects) {
+                if (effect.kind === 'card-hook')
+                    continue;
+                const { afterTicks: _afterTicks, ...immediate } = effect;
+                dealt += applyEffect(ctx, immediate, proxy, target, level, scale, state, tick, 1000, spec.color);
+            }
+        }
+        finally {
+            state.fighters[owner] = realCaster;
+        }
+        clone.x = proxy.x;
+        clone.y = proxy.y;
+        clone.z = proxy.z;
+        clone.health = Math.min(clone.maxHealth, Math.max(0, proxy.health));
+        if (clone.health <= 0 && state.constructs.includes(clone)) {
+            destroyConstruct(ctx, state, clone, tick, (1 - owner));
+        }
+    }
+    return dealt;
+}
+/** A living Trale clone can Mimic a non-consumable card played after it spawned. */
+function collectTimeCloneMimic(ctx, state, spec, placedSeq, tick) {
+    for (const clone of [...state.constructs]) {
+        if (clone.tag !== 'trale-clone' || clone.health <= 0 || clone.clone === null)
+            continue;
+        if (!state.constructs.includes(clone))
+            continue;
+        if (clone.clone.cards.includes(spec.id))
+            continue;
+        const chance = tick < clone.clone.mimicBoostUntil ? 1000 : clone.clone.mimicChancePermille;
+        if (chance <= 0)
+            continue;
+        if (rollPermille(clone.id * 131 + placedSeq, tick, 1000) >= chance)
+            continue;
+        clone.clone.cards.push(spec.id);
+        addHook(state, clone.owner, 'time-clone-mimic', `Trale clone mimicked ${spec.name}`, tick, {
+            ...(ctx.cards.has(spec.id) ? { card: spec.id } : {}),
+            data: { clone: clone.id, chancePermille: chance },
+        });
+    }
 }
 /** Ticks on which a card resolves: the first, then each repeat. */
 export function resolutionTicks(spec, tick) {
@@ -1889,7 +2258,7 @@ function checkCard(ctx, card, state) {
     // An interrupt stops the cards this fighter would resolve on the following ticks.
     else if (due <= caster.interruptedUntil)
         cause = 'interrupted';
-    else if (reach !== null && distance3D(caster, target) > reach * UNIT + Math.max(0, caster.y - target.y)) {
+    else if (reach !== null && combatDistance(caster, target) > reach * UNIT + Math.max(0, caster.y - target.y)) {
         cause = 'range';
     }
     else if (spec.needsVisibility && target.hiddenTicks > 0 && !spec.effects.some((effect) => effect.kind === 'mark' || (effect.kind === 'add-marker' && effect.reveal === true))) {
@@ -1898,14 +2267,13 @@ function checkCard(ctx, card, state) {
     else if (spec.needsVisibility && visionWarped(state, caster, target, due)) {
         cause = 'vision';
     }
-    else if (spec.needsVisibility && !state.terrain.lineOfSight(eyeOf(caster), eyeOf(target)))
+    else if (spec.needsVisibility && !hasSightOf(caster, target, state.terrain))
         cause = 'blocked';
     else if (index === 0 && !requirementsMet(ctx, state, placed, spec, due))
         cause = 'condition';
     else if (index === 0) {
-        const hasTerrain = ctx.terrain !== undefined || ctx.setup.terrain !== undefined || ctx.setup.entry !== undefined;
-        const terrainMass = hasTerrain && massCost > 0 ? state.terrain.massAvailable(sourceOf().point, sourceOf().radius, massCost, sourceOf().point) : 0;
-        const terrainChromaticMass = hasTerrain && chromaticMassCost > 0
+        const terrainMass = massCost > 0 ? state.terrain.massAvailable(sourceOf().point, sourceOf().radius, massCost, sourceOf().point) : 0;
+        const terrainChromaticMass = chromaticMassCost > 0
             ? state.terrain.chromaticMassAvailable(sourceOf().point, sourceOf().radius, chromaticMassCost, sourceOf().point)
             : 0;
         if (caster.energy < energyCost ||
@@ -1963,11 +2331,10 @@ function checkCard(ctx, card, state) {
     }
     if (index === 0) {
         caster.energy -= energyCost;
-        const hasTerrain = ctx.terrain !== undefined || ctx.setup.terrain !== undefined || ctx.setup.entry !== undefined;
-        const terrain = hasTerrain ? mutableTerrain(state) : state.terrain;
-        const terrainMass = hasTerrain && massCost > 0 ? terrain.consumeMass(sourceOf().point, sourceOf().radius, massCost, sourceOf().point) : 0;
+        const terrain = mutableTerrain(state);
+        const terrainMass = massCost > 0 ? terrain.consumeMass(sourceOf().point, sourceOf().radius, massCost, sourceOf().point) : 0;
         caster.mass -= massCost - terrainMass;
-        const terrainChromaticMass = hasTerrain && chromaticMassCost > 0 ? terrain.consumeChromaticMass(sourceOf().point, sourceOf().radius, chromaticMassCost, sourceOf().point) : 0;
+        const terrainChromaticMass = chromaticMassCost > 0 ? terrain.consumeChromaticMass(sourceOf().point, sourceOf().radius, chromaticMassCost, sourceOf().point) : 0;
         caster.soul -= soulCost;
         caster.chromaticMass -= chromaticMassCost - terrainChromaticMass;
         state.ambient.chroma -= ambientChromaCost;
@@ -2193,7 +2560,7 @@ function arenaMostlyUndestroyed(state) {
 function hasFriendlyStructure(state, owner) {
     return (state.spires.some((spire) => spire.owner === owner) ||
         state.turrets.some((turret) => turret.owner === owner) ||
-        state.constructs.some((construct) => construct.owner === owner && construct.health > 0));
+        state.constructs.some((construct) => construct.owner === owner && construct.health > 0 && construct.tag !== 'trale-clone'));
 }
 /** Blue's standing spire reduces damage taken near it. */
 function guardedDamage(target, damage, state) {
@@ -2494,7 +2861,7 @@ function applyEffect(ctx, effect, caster, target, level, scale, state, tick, str
             };
             const backfire = fieldBackfirePermille(state, caster, target, tick);
             if (!missed && backfire > 0 && rollPermille(caster.id * 61 + tick, tick, 1000) < backfire) {
-                const selfDamage = buildDamage(target.health, distance3D(caster, target));
+                const selfDamage = buildDamage(target.health, combatDistance(caster, target));
                 if (effect.consumeMarker)
                     delete target.markers[effect.consumeMarker];
                 if (selfDamage > 0 && twinSword)
@@ -2541,7 +2908,7 @@ function applyEffect(ctx, effect, caster, target, level, scale, state, tick, str
                 }
                 else {
                     const wasAlive = target.health > 0;
-                    const damage = buildDamage(target.health, distance3D(caster, target));
+                    const damage = buildDamage(target.health, combatDistance(caster, target));
                     dealt = hitFighter(ctx, target, damage, caster, tick, state);
                     cutFighter(wasAlive);
                 }
@@ -2549,7 +2916,7 @@ function applyEffect(ctx, effect, caster, target, level, scale, state, tick, str
             else if (effect.radiusUnits !== undefined) {
                 // An area attack catches the fighter and every enemy turret/construct near them.
                 const wasAlive = target.health > 0;
-                const damage = buildDamage(target.health, distance3D(caster, target));
+                const damage = buildDamage(target.health, combatDistance(caster, target));
                 dealt = hitFighter(ctx, target, damage, caster, tick, state);
                 cutFighter(wasAlive);
                 for (const turret of state.turrets.filter((standing) => standing.owner === target.id && standing.health > 0)) {
@@ -2582,7 +2949,7 @@ function applyEffect(ctx, effect, caster, target, level, scale, state, tick, str
             }
             else {
                 const wasAlive = target.health > 0;
-                const damage = buildDamage(target.health, distance3D(caster, target));
+                const damage = buildDamage(target.health, combatDistance(caster, target));
                 dealt = hitFighter(ctx, target, damage, caster, tick, state);
                 cutFighter(wasAlive);
             }
@@ -3620,8 +3987,9 @@ function tickParadoxUpkeep(ctx, fighter) {
 function finishMovement(ctx, state, fighter, opponent, tick, oldX, oldZ, oldDist) {
     const moved = fighter.x !== oldX || fighter.z !== oldZ;
     if (fighter.advanceMaxStacks > 0) {
-        // Consecutive ticks moving toward the opponent build the advance bonus.
-        const towardDot = (fighter.x - oldX) * (opponent.x - oldX) + (fighter.z - oldZ) * (opponent.z - oldZ);
+        // Consecutive ticks moving toward the opponent build the advance bonus
+        // (across the arena edge too, for a fighter that wraps).
+        const towardDot = (fighter.x - oldX) * towardDelta(fighter, opponent.x - oldX) + (fighter.z - oldZ) * towardDelta(fighter, opponent.z - oldZ);
         if (moved && towardDot > 0)
             fighter.advanceStacks = Math.min(fighter.advanceMaxStacks, fighter.advanceStacks + 1);
         else
@@ -3711,8 +4079,8 @@ function movePassively(ctx, fighter, opponent, tick, state) {
     }
     if (mode.kind === 'waypoint') {
         const point = PATROL_POINTS[fighter.waypoint % PATROL_POINTS.length];
-        const px = point.x * UNIT - fighter.x;
-        const pz = point.z * UNIT - fighter.z;
+        const px = towardDelta(fighter, point.x * UNIT - fighter.x);
+        const pz = towardDelta(fighter, point.z * UNIT - fighter.z);
         const length = isqrt(px * px + pz * pz);
         if (length <= speed) {
             fighter.waypoint += 1;
@@ -3729,8 +4097,8 @@ function movePassively(ctx, fighter, opponent, tick, state) {
     }
     if (opponent.dead)
         return;
-    const dx = opponent.x - fighter.x;
-    const dz = opponent.z - fighter.z;
+    const dx = towardDelta(fighter, opponent.x - fighter.x);
+    const dz = towardDelta(fighter, opponent.z - fighter.z);
     const dist = Math.max(isqrt(dx * dx + dz * dz), 1);
     const toward = { x: Math.floor((dx * speed) / dist), z: Math.floor((dz * speed) / dist) };
     const half = { x: Math.floor(toward.x / 2), z: Math.floor(toward.z / 2) };
@@ -3743,9 +4111,31 @@ function movePassively(ctx, fighter, opponent, tick, state) {
             if (dist > want)
                 step = toward;
             break;
-        case 'retreat':
-            step = { x: -toward.x, z: -toward.z };
+        case 'retreat': {
+            let rx = -toward.x;
+            let rz = -toward.z;
+            if (fighter.wrapAround) {
+                // On a wrapped arena the farthest point from the target is the
+                // antipode, half an arena away on each axis. Stop there instead of
+                // stepping past it and flickering across the edge.
+                const half = ARENA / 2;
+                // Stop a little short of the antipode. When the opponent stands near
+                // the middle of the arena their antipode lies on the edge seam, and
+                // without this gap a retreating fighter would chase it across the seam
+                // every few ticks.
+                const margin = 3 * UNIT;
+                const clampAxis = (v, d) => {
+                    const remaining = half - margin - Math.abs(d);
+                    if (remaining <= 0)
+                        return 0;
+                    return Math.trunc(Math.sign(v) * Math.min(Math.abs(v), remaining));
+                };
+                rx = clampAxis(rx, dx);
+                rz = clampAxis(rz, dz);
+            }
+            step = { x: rx, z: rz };
             break;
+        }
         case 'orbit':
             if (dist > want + margin) {
                 step = toward;
@@ -3778,6 +4168,10 @@ function movePassively(ctx, fighter, opponent, tick, state) {
         finishMovement(ctx, state, fighter, opponent, tick, oldX, oldZ, oldDist);
         return;
     }
+    // A wrapping fighter retreating to its antipode must not carry momentum
+    // past it, or it would tick across the edge and back.
+    if (fighter.wrapAround && mode.kind === 'retreat')
+        fighter.velocity = { x: 0, z: 0 };
     const moved = moveToward(fighter, step.x, step.z, state, mode.kind === 'retreat' || mode.kind === 'orbit', speed);
     if (!moved)
         fighter.velocity = { x: 0, z: 0 };
@@ -4051,6 +4445,24 @@ function wrapCoord(n) {
     const wrapped = n % ARENA;
     return wrapped < 0 ? wrapped + ARENA : wrapped;
 }
+/**
+ * The displacement to a point the short way round the arena. A fighter that
+ * wraps crosses the edge; without this its movement would measure straight
+ * across the arena and step outward at the edge, flipping sides every tick.
+ */
+function wrapDelta(delta) {
+    const half = Math.floor(ARENA / 2);
+    let d = delta % ARENA;
+    if (d > half)
+        d -= ARENA;
+    else if (d < -half)
+        d += ARENA;
+    return d;
+}
+/** Displacement along one axis, measured the short way for a fighter that wraps. */
+function towardDelta(fighter, delta) {
+    return fighter.wrapAround ? wrapDelta(delta) : delta;
+}
 function surfaceCoord(fighter, n) {
     return fighter.wrapAround ? wrapCoord(n) : clamp(n);
 }
@@ -4157,7 +4569,11 @@ export function cloneState(state) {
             wasInside: [field.wasInside[0], field.wasInside[1]],
             exitPaid: [field.exitPaid[0], field.exitPaid[1]],
         })),
-        constructs: state.constructs.map((construct) => ({ ...construct, spec: { ...construct.spec } })),
+        constructs: state.constructs.map((construct) => ({
+            ...construct,
+            spec: { ...construct.spec },
+            ...(construct.clone === null ? {} : { clone: { ...construct.clone, cards: [...construct.clone.cards] } }),
+        })),
         hooks: state.hooks.map((hook) => ({
             ...hook,
             ...(hook.data === undefined ? {} : { data: { ...hook.data } }),

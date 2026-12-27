@@ -62,6 +62,9 @@ export const TOOLTIPS = {
   destruction: 'Bonus damage scales with how much terrain and Mass has been permanently destroyed during the battle by the caster’s side.',
   'tick-duration': 'The effect lasts for the listed number of ticks (eight ticks per second while playing).',
 
+  // Entry terms
+  entry: 'An entry card is never placed on the timeline. Before the first tick of every duel it reshapes the arena on its fighter’s side, and its Soul cost is paid from that fighter’s starting Soul. On a match bench it is kept from duel to duel until it leaves the bench.',
+
   // Passive terms
   movement: 'How a passive fighter moves without being given a card: approach, retreat, orbit, spiral, hold position, or patrol fixed waypoints.',
   'preferred-range': 'Preferred range is the distance the movement tries to keep from the opponent, in world units.',
@@ -980,7 +983,7 @@ export function describeCard(card) {
   const lockedUntilLevel = card.lockedUntilLevel ?? null;
   const weakUntilLevel = card.weakUntilLevel ?? null;
   const kind = card.kind ?? (card.passiveSpec ? 'passive' : card.burn ? 'paradox-art' : 'active');
-  const kindLabel = kind === 'paradox-art' ? 'Paradox art' : kind === 'passive' ? 'Passive' : 'Active';
+  const kindLabel = kind === 'paradox-art' ? 'Paradox art' : kind === 'passive' ? 'Passive' : kind === 'entry' ? 'Entry' : 'Active';
   const colour = card.color ?? 'red';
 
   const costEntries = [];
@@ -1070,10 +1073,15 @@ export function describeCard(card) {
 
   const passiveEntries = card.passiveSpec ? describePassive(card.passiveSpec, displayLevel) : [];
   const burnEntries = describeBurn(card.burn);
+  // An entry card reshapes the arena before the first tick and is never placed.
+  const entryEntries = card.entry
+    ? [{ term: 'entry', label: 'At the start of every duel', value: seg(card.entry.description || 'Reshapes the arena before the battle starts.') }]
+    : [];
 
   const sections = [];
   sections.push({ id: 'costs', title: 'Costs and prerequisites', entries: costEntries });
   sections.push({ id: 'effects', title: 'Effects', entries: effectEntries });
+  if (entryEntries.length > 0) sections.push({ id: 'entry', title: 'Entry', entries: entryEntries });
   if (passiveEntries.length > 0) sections.push({ id: 'passive', title: 'Passive', entries: passiveEntries });
   if (burnEntries.length > 0) sections.push({ id: 'burn', title: 'Paradox burn', entries: burnEntries });
 

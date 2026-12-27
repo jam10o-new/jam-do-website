@@ -1,4 +1,5 @@
 import { CHARACTERS } from './characters.js';
+import { ENTRY_PLANS } from '../core/battle/entry.js';
 import { SIGNATURE_ACTIONS } from './signatures.js';
 /**
  * The example cards from the EE notes, written as compositions.
@@ -25,7 +26,29 @@ const approach = {
     upkeepHealthInParadox: 0,
     speedBonusPermilleInParadox: 0,
 };
+/**
+ * Entry cards. Each reshapes the arena before the first tick, in the way its
+ * colour's archetype used to, and is paid for from its fighter's Soul at
+ * entry. They are special: they come with a prepared loadout or a starting
+ * bench and are never the centre of a generated family. What one is worth is
+ * fixed, so the Soul it costs and its rarity are set to match.
+ */
+export const ENTRY_EXAMPLES = Object.keys(ENTRY_PLANS).map((plan) => {
+    const spec = ENTRY_PLANS[plan];
+    return {
+        id: `entry-${plan}`,
+        name: spec.name,
+        color: spec.color,
+        rarity: 'advanced',
+        approximate: false,
+        costs: [{ kind: 'soul', amount: 1 }],
+        effects: [{ kind: 'entry', plan }],
+        repeats: null,
+        special: true,
+    };
+});
 export const EXAMPLES = [
+    ...ENTRY_EXAMPLES,
     // Red: Mass Driver. Bolts and grenades.
     example('chaining-bolt', 'Chaining Bolt', 'red', 'foundational', false, [energy(10), cooldown(2)], [
         { kind: 'damage', amount: 8, rangeUnits: 30 },

@@ -12,10 +12,13 @@ import { RARITY_WEIGHT } from './units.js';
  */
 export class Bots {
     #profiles = new Map();
-    act(match) {
+    act(match, playerIds) {
         for (const player of match.players) {
-            if (!player.eliminated)
-                this.#actPlayer(match, player);
+            if (player.eliminated)
+                continue;
+            if (playerIds !== undefined && !playerIds.includes(player.id))
+                continue;
+            this.#actPlayer(match, player);
         }
     }
     rankTargets(match, playerId) {
@@ -25,7 +28,9 @@ export class Bots {
             .filter((other) => other.id !== playerId && !other.eliminated)
             .map((other) => {
             const theirs = match.content.character(other.characterId);
-            const edge = wheelModifier(myArchetype, ARCHETYPE_OF_COLOR[theirs.primary]);
+            const edge = mine.colorless === true || theirs.colorless === true
+                ? 0
+                : wheelModifier(myArchetype, ARCHETYPE_OF_COLOR[theirs.primary]);
             const group = edge > 0 ? 0 : edge < 0 ? 2 : 1;
             // Prefer an opponent the wheel favours, then the auctioneer, then the poorest.
             const key = group * 1_000_000 + (other.isAuctioneer ? 0 : 10_000) + Math.min(other.money, 9_999);
@@ -148,6 +153,8 @@ export class Bots {
     /** How well a card suits a player's character: 15 for the primary color, 12 for the secondary, 7 otherwise. */
     #affinity(match, player, card) {
         const character = match.content.character(player.characterId);
+        if (character.colorless === true)
+            return 10;
         if (card.color === character.primary)
             return 15;
         if (card.color === character.secondary)

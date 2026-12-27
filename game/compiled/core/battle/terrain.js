@@ -1,6 +1,7 @@
 export const TERRAIN_WIDTH = 100;
 export const TERRAIN_DEPTH = 100;
-export const TERRAIN_HEIGHT = 20;
+/** Ten layers of floor, then room above it for a giant fallen column and what entry cards build on top. */
+export const TERRAIN_HEIGHT = 28;
 export const UNIT = 16;
 export const UNIT_HALF = UNIT / 2;
 export const MATERIALS = {

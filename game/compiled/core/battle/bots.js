@@ -23,31 +23,40 @@ export class BattleBots {
     #rng;
     /** Ticks before a card that just failed to find a placement is tried again. */
     #retryAfter = new Map();
+    /** Cards the UI has locked; the bot must not play them during this act call. */
+    #locked = null;
     constructor(cards, options = {}) {
         this.#cards = cards;
         this.#styles = options.styles ?? [options.style ?? 'balanced', options.style ?? 'balanced'];
         this.#archetypes = options.archetypes ?? null;
         this.#rng = options.rng ?? new Rng(1);
     }
-    /** Act for the fighter whose turn it is. */
-    act(battle, sides = [0, 1]) {
+    /** Act for the fighter whose turn it is. `locked` cards are reserved for the player. */
+    act(battle, sides = [0, 1], locked = []) {
         if (battle.over)
             return;
-        if (battle.phase === 'revision') {
-            if (sides.includes(battle.turn) && !battle.inCheck(battle.turn))
-                this.#endgame(battle, battle.turn);
-            return;
+        const previous = this.#locked;
+        this.#locked = locked.length > 0 ? new Set(locked) : previous;
+        try {
+            if (battle.phase === 'revision') {
+                if (sides.includes(battle.turn) && !battle.inCheck(battle.turn))
+                    this.#endgame(battle, battle.turn);
+                return;
+            }
+            for (const side of sides) {
+                if (battle.over || battle.inCheck(side))
+                    continue;
+                const me = battle.fighter(side);
+                if (me.dead)
+                    continue;
+                if (this.#styles[side] === 'random')
+                    this.#randomAct(battle, side);
+                else
+                    this.#actFighter(battle, side, me, battle.fighter((1 - side)));
+            }
         }
-        for (const side of sides) {
-            if (battle.over || battle.inCheck(side))
-                continue;
-            const me = battle.fighter(side);
-            if (me.dead)
-                continue;
-            if (this.#styles[side] === 'random')
-                this.#randomAct(battle, side);
-            else
-                this.#actFighter(battle, side, me, battle.fighter((1 - side)));
+        finally {
+            this.#locked = previous;
         }
     }
     /** A legal placement chosen without a plan. Kept small: each placement rebuilds the timeline. */
@@ -62,7 +71,7 @@ export class BattleBots {
         }
     }
     #endgame(battle, side) {
-        const check = battle.findCheck(side);
+        const check = battle.findCheck(side, this.#locked ?? undefined);
         if (check) {
             battle.place(side, check.cardId, check.tick);
             return;
@@ -208,6 +217,8 @@ export class BattleBots {
     #held(battle, side) {
         const held = [];
         for (const id of battle.setup.fighters[side]?.loadout ?? []) {
+            if (this.#locked?.has(id) === true)
+                continue;
             const spec = this.#cards.get(id);
             if (spec)
                 held.push({ id, spec });

@@ -1,3 +1,4 @@
+import { isEntry } from './card/composition.js';
 import { Rng } from './rng.js';
 import { generateCard } from './card/generate.js';
 /** Relative strength of each rarity tier. Used for prices and, for now, for battle power. */
@@ -38,6 +39,14 @@ export class ContentIndex {
     /** The signature actions that come with a character. */
     signatureOf(characterId) {
         return this.signature[characterId] ?? [];
+    }
+    /** The entry card that reshapes the arena in this colour's way. */
+    entryOf(color) {
+        return this.examples.find((example) => example.color === color && example.effects.some(isEntry));
+    }
+    /** Add a synthetic character (archetype, random fighter or imported character) for one match. */
+    register(character) {
+        this.characters.set(character.id, character);
     }
 }
 /** A copy of an example card, as a player may hold it. */

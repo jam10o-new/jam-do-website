@@ -9,13 +9,15 @@
 import { Rng } from '../core/rng.js';
 import { Battle } from '../core/battle/engine.js';
 import { BattleBots } from '../core/battle/bots.js';
-import { SOUL_START, runTimeline, } from '../core/battle/sim.js';
+import { fighterCarry, runTimeline, } from '../core/battle/sim.js';
 import { specOf } from '../core/card/to-spec.js';
 import { EXAMPLES, SIGNATURE_ACTIONS } from '../content/examples.js';
 import { CHARACTERS } from '../content/characters.js';
 import { archetypeFighter, namedFighters, standardBody } from '../core/balance/fighters.js';
-import { prepareLoadout } from '../core/balance/direct.js';
+import { addEntryCard, prepareLoadout } from '../core/balance/direct.js';
+import { ENVIRONMENTS, entryPlanOf, environmentOf } from '../core/battle/entry.js';
 import { ARCHETYPE_OF_COLOR } from '../core/wheel.js';
+import { duelSetup } from '../core/duel.js';
 export const COLORS = ['red', 'yellow', 'blue', 'purple', 'green', 'orange'];
 export const COLOR_LABEL = {
     red: 'Red',
@@ -67,6 +69,10 @@ export function startBattleBetween(player, bot, seed) {
             loadout.push(id);
             cardLevels[id] = signatureLevel;
         }
+        // The fighter's entry card comes first in its loadout: it reshapes the
+        // arena before the battle starts and is paid for from Soul at entry.
+        if (balance.character.colorless !== true)
+            addEntryCard(side, balance.character.primary, EXAMPLES, cards, loadout, cardLevels, 1);
         const body = balance.character.body ?? standardBody();
         return {
             characterId: balance.character.id,
@@ -75,14 +81,14 @@ export function startBattleBetween(player, bot, seed) {
             cardLevels,
             maxHealth: body.health ?? 300,
             maxEnergy: body.energy ?? 100,
-            startingSoul: SOUL_START - 1,
             body,
         };
     };
     const setup = {
         durationTicks: 300,
         fighters: [fighter(player, 0, playerLoadout), fighter(bot, 1, botLoadout)],
-        entry: [playerColor, botColor],
+        // A piece of the Tower that fell away, fixed by the seed so a battle can be replayed.
+        environment: ENVIRONMENTS[Math.abs(Math.floor(seed)) % ENVIRONMENTS.length]?.id ?? 'floor-slab',
     };
     // The human chooses between multiple ways out of check; only a forced
     // single answer is played for them. The bot still answers its own checks.
@@ -92,7 +98,9 @@ export function startBattleBetween(player, bot, seed) {
         archetypes: [ARCHETYPE_OF_COLOR[playerColor], ARCHETYPE_OF_COLOR[botColor]],
         rng,
     });
-    const nameOf = (balance) => balance.population === 'named' ? balance.character.name : COLOR_LABEL[balance.character.primary];
+    const nameOf = (balance) => balance.population === 'named' || balance.population === 'random'
+        ? balance.character.name
+        : COLOR_LABEL[balance.character.primary];
     return {
         battle,
         bots,
@@ -103,6 +111,89 @@ export function startBattleBetween(player, bot, seed) {
         botColor,
         playerName: nameOf(player),
         botName: nameOf(bot),
+        colors: [playerColor, botColor],
+        names: [nameOf(player), nameOf(bot)],
+    };
+}
+/**
+ * Wrap a match duel in the same browser Session the standalone battle uses.
+ * The human may be the attacker (side 0) or defender (side 1). The opponent
+ * is played by the balanced temporal bot.
+ */
+export function startDuelSession(attacker, defender, content, humanId, seed, carry) {
+    const { setup, cards, compositions } = duelSetup(attacker, defender, content, {
+        environment: ENVIRONMENTS[Math.abs(Math.floor(seed)) % ENVIRONMENTS.length]?.id ?? 'floor-slab',
+        ...(carry === undefined ? {} : { carry }),
+    });
+    const playerSide = attacker.id === humanId ? 0 : 1;
+    const battle = new Battle(setup, cards, {
+        autoAnswerCheck: (playerSide === 0 ? ['unique', 'auto'] : ['auto', 'unique']),
+    });
+    const rng = new Rng(seed);
+    const colors = [
+        content.character(attacker.characterId).primary,
+        content.character(defender.characterId).primary,
+    ];
+    const names = [attacker.name, defender.name];
+    // Match duels use the same balanced temporal bot as temporalDuel.
+    const bots = new BattleBots(cards, { styles: ['balanced', 'balanced'], rng });
+    return {
+        battle,
+        bots,
+        cards,
+        compositions,
+        playerSide,
+        playerColor: colors[playerSide],
+        botColor: colors[(1 - playerSide)],
+        playerName: names[playerSide],
+        botName: names[(1 - playerSide)],
+        colors,
+        names,
+    };
+}
+/** Turn a finished match duel Session into the outcome the match applies. */
+export function duelOutcomeFromSession(attacker, defender, session) {
+    const battle = session.battle;
+    const winnerSide = battle.winner ?? 1;
+    const winner = winnerSide === 0 ? attacker : defender;
+    const loser = winnerSide === 0 ? defender : attacker;
+    const reason = battle.reason === 'checkmate' ? 'checkmate' : battle.reason === 'stalemate' && battle.winner !== null ? 'stalemate' : 'draw';
+    const resolved = new Set(battle.outcomes.filter((o) => o.result === 'resolved').map((o) => o.seq));
+    const played = [];
+    for (const placed of battle.timeline) {
+        if (placed.cardId === null || !resolved.has(placed.seq) || placed.cardId.startsWith('u'))
+            continue;
+        const playerId = (placed.owner === 0 ? attacker : defender).id;
+        if (placed.cardId.startsWith('s:'))
+            played.push({ playerId, unitId: null, signatureId: placed.cardId.slice(2) });
+        else {
+            const unitId = Number(placed.cardId.slice(1));
+            if (Number.isInteger(unitId))
+                played.push({ playerId, unitId, signatureId: null });
+        }
+    }
+    const record = {
+        setup: battle.setup,
+        cards: Object.fromEntries(session.cards),
+        timeline: battle.timeline,
+        outcomes: [...battle.outcomes],
+        hooks: [...battle.state.hooks],
+        ticks: battle.now,
+        winner: battle.winner,
+        reason: battle.reason,
+    };
+    return {
+        winnerId: winner.id,
+        loserId: loser.id,
+        attackerPower: battle.fighter(0).health,
+        defenderPower: battle.fighter(1).health,
+        reason,
+        played,
+        carry: {
+            attacker: fighterCarry(battle.fighter(0)),
+            defender: fighterCarry(battle.fighter(1)),
+        },
+        battle: record,
     };
 }
 export function topsOf(terrain) {
@@ -139,6 +230,18 @@ function constructView(construct) {
         tag: construct.tag,
         mode: construct.mode,
         expires: construct.expires,
+        ...(construct.clone
+            ? {
+                clone: {
+                    cards: [...construct.clone.cards],
+                    mimicChancePermille: construct.clone.mimicChancePermille,
+                    persistenceWindowTicks: construct.clone.persistenceWindowTicks,
+                    mimicBoostUntil: construct.clone.mimicBoostUntil ?? 0,
+                    spawnTick: construct.clone.spawnTick,
+                    ...(construct.clone.sourceCard === undefined ? {} : { sourceCard: construct.clone.sourceCard }),
+                },
+            }
+            : {}),
     };
 }
 /** Cells whose top changed between two terrain snapshots: [index, top]. */
@@ -192,17 +295,21 @@ export function availability(session, cardId, tick) {
     const side = session.playerSide;
     const t = tick === undefined || tick === null ? battle.now : normalTick(tick);
     if (t === null)
-        return { playable: false, reason: 'tick must be an integer', tick: null };
+        return { playable: false, reason: 'tick must be an integer', tick: null, provisional: false };
     const quick = battle.quickCanPlace(side, cardId, t);
     if (quick !== null)
-        return { playable: false, reason: quick, tick: null };
+        return { playable: false, reason: quick, tick: null, provisional: false };
     const problem = battle.canPlace(side, cardId, t);
-    return { playable: problem === null, reason: problem, tick: problem === null ? t : null };
+    return { playable: problem === null, reason: problem, tick: problem === null ? t : null, provisional: false };
 }
 function cardIds(session) {
     return session.battle.setup.fighters[session.playerSide]?.loadout ?? [];
 }
-/** Cheap, cached per-card statuses at one timeline step. */
+/**
+ * Cheap, cached per-card statuses at one timeline step. These are provisional
+ * prechecks only; anything shown to the player as playable must use
+ * handAvailability() so the displayed status matches the exact placement rule.
+ */
 export function handQuickAvailability(session, tick) {
     const battle = session.battle;
     const t = tick === undefined || tick === null ? battle.now : normalTick(tick);
@@ -231,14 +338,14 @@ export function handAvailability(session, tick) {
     }
     return cards;
 }
-/** Cached per-step resources and cheap card statuses for one timeline step. */
+/** Cached per-step resources and exact card statuses for one timeline step. */
 export function stepOf(session, tick) {
     const battle = session.battle;
     const t = Math.max(0, Math.min(Math.floor(tick), battle.setup.durationTicks));
     return {
         tick: t,
         resources: battle.resourceAt(t),
-        cards: handQuickAvailability(session, t),
+        cards: handAvailability(session, t),
         now: battle.now,
         phase: battle.phase,
         over: battle.over,
@@ -342,6 +449,47 @@ function resolvedFrames(outcomes, timeline, cardOf) {
     }
     return byFrame;
 }
+/**
+ * A composed card in the same presentation payload the battle hand uses, so
+ * auction previews can call describeCard(card) with no divergence.
+ */
+export function cardHandView(id, card, level = 1) {
+    const spec = specOf(id, card, level);
+    const lostScopes = card.costs.flatMap((cost) => (cost.kind === 'lost' ? [cost.scope] : []));
+    const previewLevel = spec.lockedUntilLevel !== undefined ? Math.max(level, spec.lockedUntilLevel) : level;
+    const preview = previewLevel > level ? specOf(id, card, previewLevel) : spec;
+    return {
+        id,
+        name: spec.name,
+        rarity: spec.rarity,
+        color: spec.color,
+        kind: spec.kind,
+        consumable: spec.consumable,
+        matchConsumable: lostScopes.some((scope) => scope === 'match' || scope === 'beyond'),
+        energyCost: spec.energyCost,
+        massCost: spec.massCost,
+        soulCost: spec.soulCost ?? 0,
+        chromaticMassCost: spec.chromaticMassCost ?? 0,
+        ambientChromaCost: spec.ambientChromaCost ?? 0,
+        leadTicks: spec.leadTicks,
+        cooldownTicks: spec.cooldownTicks,
+        rangeUnits: preview.rangeUnits,
+        needsVisibility: preview.needsVisibility,
+        level,
+        previewLevel,
+        lockedUntilLevel: spec.lockedUntilLevel ?? null,
+        weakUntilLevel: spec.weakUntilLevel ?? null,
+        effects: spec.effects.map((effect) => effect.kind),
+        effectKinds: preview.effects.map((effect) => effect.kind),
+        effectDetails: preview.effects,
+        repeats: preview.repeats,
+        passive: spec.passive != null,
+        passiveSpec: preview.passive,
+        burn: preview.burn,
+        usable: true,
+        reason: null,
+    };
+}
 export function stateOf(session, includeTerrain = false, viewTick) {
     const battle = session.battle;
     const state = viewTick === undefined ? battle.state : battle.stateAt(viewTick);
@@ -356,8 +504,10 @@ export function stateOf(session, includeTerrain = false, viewTick) {
         winner: battle.winner,
         reason: battle.reason,
         playerSide: session.playerSide,
-        colors: [session.playerColor, session.botColor],
-        names: [session.playerName, session.botName],
+        colors: session.colors ?? [session.playerColor, session.botColor],
+        names: session.names ?? [session.playerName, session.botName],
+        // The piece of the Tower this duel is fought on, for the board's dressing and the battle header.
+        environment: environmentOf(battle.setup.environment),
         fighters: state.fighters.map((f) => ({
             id: f.id,
             x: f.x,
@@ -396,6 +546,34 @@ export function stateOf(session, includeTerrain = false, viewTick) {
             leadTicks: placed.cardId === null ? 0 : (session.cards.get(placed.cardId)?.leadTicks ?? 0),
             name: placed.cardId === null ? 'burn' : (session.cards.get(placed.cardId)?.name ?? placed.cardId),
         })),
+        // Every card on the timeline, for either fighter, with how it stands toward
+        // the fighter it acts on when it is due. This is what makes the other
+        // fighter's plays readable before they land.
+        placed: battle.timeline.flatMap((placed) => {
+            if (placed.cardId === null)
+                return [];
+            const spec = session.cards.get(placed.cardId);
+            const target = cardTargetsFoe(spec) ? (1 - placed.owner) : placed.owner;
+            const due = Math.min(placed.tick, battle.setup.durationTicks - 1);
+            const prospect = battle.prospectOf(placed.owner, target, placed.cardId, due);
+            return [
+                {
+                    seq: placed.seq,
+                    owner: placed.owner,
+                    target,
+                    cardId: placed.cardId,
+                    tick: placed.tick,
+                    placedAt: placed.placedAt,
+                    name: spec?.name ?? placed.cardId,
+                    color: spec?.color ?? null,
+                    kinds: effectKinds(spec),
+                    rangeUnits: spec?.rangeUnits ?? null,
+                    needsVisibility: spec?.needsVisibility ?? false,
+                    withinReach: prospect.withinReach,
+                    sight: prospect.sight,
+                },
+            ];
+        }),
         hand: (battle.setup.fighters[session.playerSide]?.loadout ?? []).map((id) => {
             const spec = session.cards.get(id);
             const mine = state.fighters[session.playerSide];
@@ -405,6 +583,7 @@ export function stateOf(session, includeTerrain = false, viewTick) {
             const sacrificed = mine?.sacrificed.includes(id) ?? false;
             const locked = spec?.lockedUntilLevel !== undefined && level < spec.lockedUntilLevel;
             const composition = session.compositions.get(id);
+            const lostScopes = (composition?.costs ?? []).flatMap((cost) => cost.kind === 'lost' ? [cost.scope] : []);
             const previewLevel = spec?.lockedUntilLevel !== undefined ? Math.max(level, spec.lockedUntilLevel) : level;
             const preview = composition !== undefined && previewLevel > level ? specOf(id, composition, previewLevel) : spec;
             return {
@@ -414,6 +593,7 @@ export function stateOf(session, includeTerrain = false, viewTick) {
                 color: spec?.color ?? null,
                 kind: spec?.kind ?? 'active',
                 consumable: spec?.consumable === true,
+                matchConsumable: lostScopes.some((scope) => scope === 'match' || scope === 'beyond'),
                 energyCost: spec?.energyCost ?? 0,
                 massCost: spec?.massCost ?? 0,
                 soulCost: spec?.soulCost ?? 0,
@@ -433,9 +613,11 @@ export function stateOf(session, includeTerrain = false, viewTick) {
                 repeats: preview?.repeats ?? null,
                 passive: spec?.passive != null,
                 passiveSpec: preview?.passive ?? null,
+                // An entry card has already reshaped the arena: it is never placed.
+                entry: spec?.entry ? (entryPlanOf(spec.entry.plan) ?? { id: spec.entry.plan, name: spec.name, color: spec.color, description: '' }) : null,
                 burn: preview?.burn ?? null,
-                usable: !used && !disabled && !sacrificed && !locked,
-                reason: disabled ? 'crippled' : sacrificed ? 'sacrificed' : used ? 'used' : locked ? 'locked' : null,
+                usable: spec?.kind !== 'entry' && !used && !disabled && !sacrificed && !locked,
+                reason: spec?.kind === 'entry' ? 'entry' : disabled ? 'crippled' : sacrificed ? 'sacrificed' : used ? 'used' : locked ? 'locked' : null,
             };
         }),
         burns: battle.burns,
@@ -510,14 +692,36 @@ export function botTurn(session) {
     if (!battle.over)
         battle.advance();
 }
-/** Let the bot take over the player's side and play the current timeline to completion. */
-export function handOverToBot(session) {
+/** Cards the player holds whose costs consume them for the rest of the match. */
+export function defaultHandoverLocks(session) {
+    const loadout = session.battle.setup.fighters[session.playerSide]?.loadout ?? [];
+    const locked = [];
+    for (const id of loadout) {
+        const card = session.compositions.get(id);
+        if (card === undefined)
+            continue;
+        const consumedForMatch = card.costs.some((cost) => cost.kind === 'lost' && (cost.scope === 'match' || cost.scope === 'beyond'));
+        if (consumedForMatch)
+            locked.push(id);
+    }
+    return locked;
+}
+/**
+ * Let the bot take over the player's side and play the current timeline to
+ * completion. Cards in `locked` are reserved for the player and never played
+ * by the bot (including automatic check/paradox answers). When `locked` is
+ * omitted, match-consumable cards are reserved by default.
+ */
+export function handOverToBot(session, locked) {
     const battle = session.battle;
     if (battle.over)
         return;
-    battle.handOver(session.playerSide);
+    const playerLoadout = battle.setup.fighters[session.playerSide]?.loadout ?? [];
+    const requested = locked === undefined ? defaultHandoverLocks(session) : locked;
+    const reserved = [...new Set(requested.map(String))].filter((id) => playerLoadout.includes(id));
+    battle.handOver(session.playerSide, reserved);
     for (let guard = 0; guard < 10000 && !battle.over; guard++) {
-        session.bots.act(battle);
+        session.bots.act(battle, undefined, reserved);
         if (!battle.over)
             battle.advance();
     }

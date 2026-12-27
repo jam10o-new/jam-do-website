@@ -1,6 +1,7 @@
 import { Battle } from '../battle/engine.js';
 import { BattleBots } from '../battle/bots.js';
-import { SOUL_START } from '../battle/sim.js';
+import { ENVIRONMENTS } from '../battle/entry.js';
+import { isEntry } from '../card/composition.js';
 import { specOf } from '../card/to-spec.js';
 import { generateCard } from '../card/generate.js';
 import { ARCHETYPE_OF_COLOR } from '../wheel.js';
@@ -9,6 +10,26 @@ export function pickStyle(rng) {
     return rng.pick(BATTLE_STYLES);
 }
 /** Build a loadout once, so a fixed fighter can fight many battles. */
+/**
+ * The entry card of a colour, from the examples. Undefined when the pool has none.
+ */
+export function entryCardOf(color, examples) {
+    return examples.find((example) => example.color === color && example.effects.some(isEntry));
+}
+/**
+ * Put a fighter's entry card at the front of its loadout. It is the first
+ * thing to resolve: the arena is reshaped before the battle starts.
+ */
+export function addEntryCard(side, color, examples, cards, loadout, cardLevels, level) {
+    const example = entryCardOf(color, examples);
+    if (example === undefined)
+        return undefined;
+    const id = `e${side}`;
+    cards.set(id, specOf(id, example, level));
+    loadout.unshift(id);
+    cardLevels[id] = level;
+    return id;
+}
 export function prepareLoadout(rng, fighter, options) {
     const color = fighter.character.primary;
     const secondary = fighter.character.secondary;
@@ -200,6 +221,8 @@ export function runDirectBattle(options) {
     const fighter = (balance, side, prepared) => {
         const loadout = [];
         const cardLevels = {};
+        if (options.entry !== false && balance.character.colorless !== true)
+            addEntryCard(side, balance.character.primary, options.examples, cards, loadout, cardLevels, 1);
         for (let i = 0; i < options.cardsPerFighter; i++) {
             const id = `b${side}:${i}`;
             const entry = prepared?.cards[i];
@@ -233,14 +256,15 @@ export function runDirectBattle(options) {
             cardLevels,
             maxHealth: body?.health ?? 300,
             maxEnergy: body?.energy ?? 100,
-            ...(options.entry === false ? {} : { startingSoul: SOUL_START - 1 }),
             ...(body === undefined ? {} : { body }),
         };
     };
     const setup = {
         durationTicks: options.durationTicks ?? 300,
         fighters: [fighter(attacker, 0, options.attackerLoadout), fighter(defender, 1, options.defenderLoadout)],
-        ...(options.entry === false ? {} : { entry: [attacker.character.primary, defender.character.primary] }),
+        // The duel is fought on a piece of the Tower that fell away. Which one is
+        // drawn like the rest of the battle, so a balance run sees all of them.
+        environment: options.environment ?? (ENVIRONMENTS[rng.intBelow(ENVIRONMENTS.length)]?.id ?? 'floor-slab'),
     };
     const battle = new Battle(setup, cards);
     const bots = new BattleBots(cards, { styles, archetypes, rng });

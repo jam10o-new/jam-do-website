@@ -1,15 +1,17 @@
-import { isAfterBattle } from './card/composition.js';
+import { isEntry, isAfterBattle } from './card/composition.js';
 import { generateCard } from './card/generate.js';
 import { Rng } from './rng.js';
 import { Hasher, toHex8 } from './hash.js';
-import { ContentIndex, RARITY_WEIGHT, makeUnit } from './units.js';
+import { ContentIndex, RARITY_WEIGHT, cardOfExample, makeUnit } from './units.js';
+import { archetypeFighter, randomFighter } from './balance/fighters.js';
 export const DEFAULT_CONFIG = {
     playerCount: 6,
     seed: 1,
     startingMoney: 200,
     lives: 12,
-    incomePerUnit: 3,
-    benchSlots: 5,
+    incomePerUnit: 0,
+    benchSlots: 8,
+    benchSlotsPerTowerLevel: 1,
     summonSlots: 3,
     auctionTicks: 600,
     bidGapTicks: 40,
@@ -17,12 +19,26 @@ export const DEFAULT_CONFIG = {
     minBid: 5,
     minIncrement: 1,
     ascendBaseCost: 60,
+    ascensionPointCost: 1,
     maxTowerLevel: 6,
+    deleteRefundPermille: 500,
+    deleteXpPermille: 500,
     maxRounds: 400,
     checkmateCostsLife: false,
     collapseQuietRounds: 8,
     duelVictoryXp: 25,
+    victoryMoneyBase: 10,
+    victoryMoneyPerLoserLevel: 10,
+    victoryAscensionBase: 10,
+    victoryAscensionPerLoserLevel: 10,
+    bottomLossLifeOverHalfBench: 1,
+    victoryDecisivenessBonus: 1000,
+    upsetLossLife: 1,
 };
+/** Whether a card is an entry card: one that reshapes the arena before the first tick and is never played. */
+export function isEntryCard(card) {
+    return card.effects.some(isEntry);
+}
 /** Numbers for the event log, one per way a duel can be decided. */
 const DUEL_REASON = { checkmate: 0, stalemate: 1, draw: 2, strength: 3 };
 export class Match {
@@ -45,18 +61,43 @@ export class Match {
     #controller;
     #resolver;
     #hasher = new Hasher();
+    #options;
+    /** The seat reserved for a human player, or null when every seat is automated. */
+    humanPlayerId;
     #nextUnitId = 1;
     #nextLotId = 1;
     #seq = 0;
     /** Rounds in a row, up to the end of the last one, in which nobody lost a life. */
     #quietRounds = 0;
     #lifeLostThisRound = false;
-    constructor(content, cfg, controller, resolver) {
+    #auctionStartTick = 0;
+    #auctionStep = 0;
+    #auctionActive = false;
+    #combatStanding = new Set();
+    #combatWave = 0;
+    #combatOrder = [];
+    #combatIndex = 0;
+    #combatPending = null;
+    #combatActive = false;
+    /** Resources that roll over between duels in the current combat round; cleared at its start. */
+    #duelCarry = new Map();
+    constructor(content, cfg, controller, resolver, options = {}) {
         this.cfg = cfg;
         this.content = new ContentIndex(content);
         this.rng = new Rng(cfg.seed);
         this.#controller = controller;
         this.#resolver = resolver;
+        this.#options = options;
+        if (options.human !== undefined) {
+            const humanId = options.human.playerId ?? 0;
+            if (!Number.isInteger(humanId) || humanId < 0 || humanId >= cfg.playerCount) {
+                throw new Error(`Human seat ${humanId} is outside a ${cfg.playerCount}-player match`);
+            }
+            this.humanPlayerId = humanId;
+        }
+        else {
+            this.humanPlayerId = null;
+        }
     }
     // ---------- Running the match ----------
     /** Plays the whole match to its end. */
@@ -78,6 +119,280 @@ export class Match {
         if (this.phase === 'ended')
             throw new Error('The match has already ended.');
         this.#runRound();
+    }
+    /**
+     * Begin the next round's auction phase. For an interactive match call
+     * `start()`, then `beginRound()`, then `stepAuction()` until it returns
+     * false. `playRound()` runs the same steps in one call.
+     */
+    beginRound() {
+        if (this.phase === 'ended')
+            throw new Error('The match has already ended.');
+        this.round += 1;
+        this.phase = 'auction';
+        this.#lifeLostThisRound = false;
+        for (const p of this.players) {
+            p.wonExternalThisRound = false;
+            if (p.eliminated)
+                continue;
+            const income = (p.bench.length + p.summons.length) * this.cfg.incomePerUnit;
+            if (income <= 0)
+                continue;
+            p.money += income;
+            this.#emit('income', `${p.name} earns ${income} from ${p.bench.length + p.summons.length} units.`, {
+                player: p.id,
+                amount: income,
+            });
+        }
+        const auctioneer = this.auctioneerId === null ? null : this.player(this.auctioneerId);
+        this.#emit('round-start', auctioneer ? `Round ${this.round}. ${auctioneer.name} is the auctioneer.` : `Round ${this.round}.`, { round: this.round, auctioneer: this.auctioneerId ?? -1 });
+        this.#auctionStartTick = this.tick;
+        this.#auctionStep = 0;
+        this.#auctionActive = true;
+    }
+    /** Whether an interactive auction still has ticks to step. */
+    get auctionOpen() {
+        return this.#auctionActive;
+    }
+    /**
+     * Advance the auction by one tick (lot arrival, controllers, settlements).
+     * Returns false once the auction phase has closed.
+     */
+    stepAuction() {
+        if (!this.#auctionActive)
+            return false;
+        const cfg = this.cfg;
+        const t = this.#auctionStep;
+        this.tick = this.#auctionStartTick + t;
+        if (this.rng.chance(cfg.lotArrivalPerMille)) {
+            this.#openLot(makeUnit(this.content, this.rng, this.#nextUnitId++, this.maxTowerLevel()), null, null, true);
+        }
+        this.#controller.act(this);
+        for (const lot of [...this.lots]) {
+            if (lot.bids.length > 0 && this.tick - lot.lastBidTick >= cfg.bidGapTicks)
+                this.#settle(lot);
+        }
+        this.#auctionStep += 1;
+        if (this.#auctionStep >= cfg.auctionTicks) {
+            this.tick = this.#auctionStartTick + cfg.auctionTicks;
+            this.#closeAuction();
+            this.#auctionActive = false;
+            return false;
+        }
+        return true;
+    }
+    /** Whether interactive combat still has duels to resolve. */
+    get combatOpen() {
+        return this.#combatActive;
+    }
+    /** The duel waiting for an outcome from `resolveCombatDuel`, if one is pending. */
+    get pendingDuel() {
+        return this.#combatPending === null ? null : { ...this.#combatPending };
+    }
+    /** Deterministic third player who witnesses this duel, or null when only the two fighters remain. */
+    witnessFor(attackerId, defenderId) {
+        const candidates = this.players
+            .filter((p) => !p.eliminated && p.id !== attackerId && p.id !== defenderId)
+            .map((p) => p.id)
+            .sort((a, b) => a - b);
+        if (candidates.length === 0)
+            return null;
+        const index = (this.round * 31 + attackerId * 7 + defenderId * 13) % candidates.length;
+        return candidates[index];
+    }
+    /** Resources carried into a duel between these two seats in the current combat round. */
+    duelCarryFor(attackerId, defenderId) {
+        const attacker = this.#duelCarry.get(attackerId);
+        const defender = this.#duelCarry.get(defenderId);
+        return {
+            ...(attacker === undefined ? {} : { attacker }),
+            ...(defender === undefined ? {} : { defender }),
+        };
+    }
+    /** Begin the combat phase after the auction has closed. */
+    beginCombat() {
+        this.phase = 'combat';
+        this.#duelCarry.clear();
+        this.#combatStanding = new Set(this.active().map((p) => p.id));
+        this.#combatWave = 0;
+        this.#combatOrder = [];
+        this.#combatIndex = 0;
+        this.#combatPending = null;
+        this.#combatActive = this.#combatStanding.size > 1;
+    }
+    /**
+     * Select and return the next duel to resolve for interactive play. Returns
+     * null once every wave is complete and the round winner has been seated.
+     * If a duel is pending, it is returned again; resolve it with
+     * `resolveCombatDuel` before asking for the next one.
+     */
+    nextCombatDuel() {
+        if (!this.#combatActive)
+            return null;
+        if (this.#combatPending !== null)
+            return { ...this.#combatPending };
+        for (;;) {
+            if (this.#combatStanding.size <= 1 || this.#combatWave >= this.players.length) {
+                this.#finishCombat();
+                return null;
+            }
+            if (this.#combatIndex >= this.#combatOrder.length) {
+                this.#combatWave += 1;
+                this.#emit('wave', `Wave ${this.#combatWave}: ${this.#combatStanding.size} players standing.`, {
+                    wave: this.#combatWave,
+                    standing: this.#combatStanding.size,
+                });
+                this.#combatOrder = this.rng.shuffle([...this.#combatStanding]);
+                this.#combatIndex = 0;
+            }
+            while (this.#combatIndex < this.#combatOrder.length) {
+                const attackerId = this.#combatOrder[this.#combatIndex++];
+                if (!this.#combatStanding.has(attackerId))
+                    continue;
+                const defenderId = this.#controller
+                    .rankTargets(this, attackerId)
+                    .find((id) => id !== attackerId && this.#combatStanding.has(id));
+                if (defenderId === undefined)
+                    continue;
+                this.#combatPending = { attackerId, defenderId };
+                return { attackerId, defenderId };
+            }
+        }
+    }
+    /** Apply the outcome of the duel returned by `nextCombatDuel`. */
+    resolveCombatDuel(outcome) {
+        if (!this.#combatActive)
+            return 'combat is not active';
+        const pending = this.#combatPending;
+        if (pending === null)
+            return 'no duel is pending';
+        const attacker = this.player(pending.attackerId);
+        const defender = this.player(pending.defenderId);
+        this.#applyDuelOutcome(attacker, defender, outcome);
+        this.#combatPending = null;
+        return null;
+    }
+    /** Apply a duel result: record its battle, eliminate the loser from the round, and act afterwards. */
+    #applyDuelOutcome(attacker, defender, outcome) {
+        const loser = this.player(outcome.loserId);
+        const winner = this.player(outcome.winnerId);
+        // Snapshot the loser's Tower state at the moment of defeat; after-duel card
+        // effects can change these before the consequences below are applied.
+        const loserTowerLevel = loser.towerLevel;
+        const winnerTowerLevel = winner.towerLevel;
+        const bottomBenchPenalty = this.losesLifeForBottomLoss(loser);
+        const upsetPenalty = this.losesLifeForUpsetLoss(loserTowerLevel, winnerTowerLevel);
+        if (outcome.carry?.attacker !== undefined)
+            this.#duelCarry.set(attacker.id, outcome.carry.attacker);
+        if (outcome.carry?.defender !== undefined)
+            this.#duelCarry.set(defender.id, outcome.carry.defender);
+        const battleIndex = outcome.battle === undefined ? -1 : this.battles.length;
+        if (outcome.battle !== undefined)
+            this.battles.push(outcome.battle);
+        this.#combatStanding.delete(loser.id);
+        const decided = outcome.reason === 'checkmate'
+            ? 'checkmates'
+            : outcome.reason === 'stalemate'
+                ? 'beats on health left'
+                : outcome.reason === 'draw'
+                    ? 'is given, as defender, a drawn duel against'
+                    : 'beats';
+        this.#emit('duel', `${winner.name} ${decided} ${loser.name}.`, {
+            attacker: attacker.id,
+            defender: defender.id,
+            winner: winner.id,
+            loser: loser.id,
+            attackerPower: outcome.attackerPower,
+            defenderPower: outcome.defenderPower,
+            reason: DUEL_REASON[outcome.reason],
+            ...(battleIndex < 0 ? {} : { battle: battleIndex }),
+        });
+        if (this.cfg.checkmateCostsLife)
+            this.#loseLife(loser, 'checkmated');
+        this.#applyPlayedCards(winner, loser, outcome.played);
+        this.#gainFromVictory(winner, outcome.played);
+        if (!winner.eliminated)
+            this.#rewardDuelVictory(winner, loser, loserTowerLevel, outcome, attacker.id);
+        if (bottomBenchPenalty && !loser.eliminated) {
+            for (let i = 0; i < this.cfg.bottomLossLifeOverHalfBench && !loser.eliminated; i++) {
+                this.#loseLife(loser, 'lost a duel at the bottom of the Tower with an over-half-full bench');
+            }
+        }
+        if (upsetPenalty && !loser.eliminated) {
+            for (let i = 0; i < this.cfg.upsetLossLife && !loser.eliminated; i++) {
+                this.#loseLife(loser, 'lost a duel to a rival standing lower on the Tower');
+            }
+        }
+    }
+    /**
+     * How decisively a duel was won, as a share in per-mille of the victory
+     * reward. A checkmate is worth more than a win on health left. Health kept
+     * compared with the loser adds up to another share, and a checkmate that
+     * lands before the timeline runs out adds a little for speed. The placeholder
+     * strength comparison and a drawn duel add nothing. The total never passes
+     * `victoryDecisivenessBonus`.
+     */
+    decisivenessBonus(outcome, attackerId) {
+        const cap = this.cfg.victoryDecisivenessBonus;
+        if (cap <= 0 || outcome.reason === 'strength' || outcome.reason === 'draw')
+            return 0;
+        let bonus = outcome.reason === 'checkmate' ? 400 : 200;
+        // Health left at the end of a temporal duel, for whoever won and lost.
+        if (outcome.battle !== undefined) {
+            const winnerHealth = Math.max(0, outcome.winnerId === attackerId ? outcome.attackerPower : outcome.defenderPower);
+            const loserHealth = Math.max(0, outcome.loserId === attackerId ? outcome.attackerPower : outcome.defenderPower);
+            const total = winnerHealth + loserHealth;
+            if (total > 0)
+                bonus += Math.floor((Math.max(0, winnerHealth - loserHealth) * 400) / total);
+            const duration = outcome.battle.setup.durationTicks;
+            if (outcome.reason === 'checkmate' && duration > 0)
+                bonus += Math.floor((Math.max(0, duration - outcome.battle.ticks) * 200) / duration);
+        }
+        return Math.min(cap, bonus);
+    }
+    /** Pay the victor money and ascension points from the loser's Tower level, more for a decisive win. */
+    #rewardDuelVictory(winner, loser, loserTowerLevel, outcome, attackerId) {
+        const base = this.victoryReward(loserTowerLevel);
+        if (base.money <= 0 && base.ascension <= 0)
+            return;
+        const decisiveness = this.decisivenessBonus(outcome, attackerId);
+        const reward = {
+            money: Math.floor((base.money * (1000 + decisiveness)) / 1000),
+            ascension: Math.floor((base.ascension * (1000 + decisiveness)) / 1000),
+        };
+        winner.money += reward.money;
+        winner.towerProgress += reward.ascension;
+        const forWin = decisiveness > 0 ? `, plus ${Math.floor(decisiveness / 10)}% for a decisive win` : '';
+        this.#emit('victory-reward', `${winner.name} earns $${reward.money} and ${reward.ascension} ascension point${reward.ascension === 1 ? '' : 's'} for defeating ${loser.name} (Tower L${loserTowerLevel})${forWin}.`, {
+            player: winner.id,
+            loser: loser.id,
+            towerLevel: loserTowerLevel,
+            money: reward.money,
+            ascension: reward.ascension,
+            decisiveness,
+        });
+    }
+    /**
+     * Resolve the remaining combat phase with the configured duel resolver.
+     * Interactive play instead walks `nextCombatDuel` and `resolveCombatDuel`.
+     */
+    runCombat() {
+        this.beginCombat();
+        for (;;) {
+            const duel = this.nextCombatDuel();
+            if (duel === null)
+                break;
+            const attacker = this.player(duel.attackerId);
+            const defender = this.player(duel.defenderId);
+            const outcome = this.#resolver(attacker, defender, this.content, this.rng, this.duelCarryFor(attacker.id, defender.id));
+            const problem = this.resolveCombatDuel(outcome);
+            if (problem !== null)
+                throw new Error(problem);
+        }
+    }
+    /** Apply end-of-round Tower collapse after combat. */
+    finishRound() {
+        this.#collapseCheck();
     }
     /** Decides the winner from whoever is left. */
     finish() {
@@ -168,10 +483,12 @@ export class Match {
         if (amount > player.money - this.committed(playerId))
             return 'not enough money';
         const character = this.content.character(player.characterId);
-        const unit = makeUnit(this.content, this.rng, this.#nextUnitId++, this.maxTowerLevel(), character.primary);
-        if (player.isAuctioneer && this.benchLoad(player) + this.pendingWins(playerId) < this.cfg.benchSlots) {
+        const preferColor = character.colorless === true ? undefined : character.primary;
+        const unit = makeUnit(this.content, this.rng, this.#nextUnitId++, this.maxTowerLevel(), preferColor);
+        if (player.isAuctioneer && this.benchLoad(player) + this.pendingWins(playerId) < this.benchSlotsFor(player)) {
             player.money -= amount;
             player.towerProgress += amount;
+            unit.lastAuctionValue = amount;
             player.bench.push(unit);
             this.#emit('summon-to-bench', `${player.name}, as auctioneer, summons a unit to the bench for ${amount}.`, {
                 player: playerId,
@@ -188,7 +505,10 @@ export class Match {
         });
         return this.bid(playerId, lot.id, amount);
     }
-    /** Throw away a unit. Anyone may do this. Nothing is paid back. */
+    /**
+     * Throw away a unit. Anyone may do this. A share of its value is refunded as
+     * money and another share becomes experience shared by the remaining cards.
+     */
     deleteUnit(playerId, unitId) {
         const player = this.players[playerId];
         if (!player || player.eliminated)
@@ -197,9 +517,27 @@ export class Match {
             const index = list.findIndex((u) => u.id === unitId);
             if (index >= 0) {
                 const unit = list.splice(index, 1)[0];
-                this.#emit('unit-deleted', `${player.name} deletes ${unit.card.name}.`, {
+                const value = deletionValue(unit);
+                const refund = Math.floor((value * this.cfg.deleteRefundPermille) / 1000);
+                const xpPool = Math.floor((value * this.cfg.deleteXpPermille) / 1000);
+                if (refund > 0)
+                    player.money += refund;
+                const remaining = [...player.bench, ...player.summons];
+                const share = remaining.length > 0 ? Math.floor(xpPool / remaining.length) : 0;
+                if (share > 0)
+                    for (const other of remaining)
+                        this.#gainExperience(player, other, share);
+                const extras = [];
+                if (refund > 0)
+                    extras.push(`refunds $${refund}`);
+                if (share > 0)
+                    extras.push(`${share} experience goes to each of ${remaining.length} remaining card${remaining.length === 1 ? '' : 's'}`);
+                this.#emit('unit-deleted', `${player.name} deletes ${unit.card.name}${extras.length > 0 ? `: ${extras.join('; ')}` : ''}.`, {
                     player: playerId,
                     unit: unit.id,
+                    refund,
+                    xp: share,
+                    xpPool,
                 });
                 return null;
             }
@@ -223,6 +561,29 @@ export class Match {
         this.#emit('listed', `${player.name} puts their ${unit.card.name} up for auction.`, {
             player: playerId,
             unit: unit.id,
+        });
+        return null;
+    }
+    /** Buy ascension points directly with money during the auction phase. */
+    buyAscension(playerId, points = 1) {
+        if (this.phase !== 'auction')
+            return 'not in the auction phase';
+        const player = this.players[playerId];
+        if (!player || player.eliminated)
+            return 'no such player';
+        if (!Number.isInteger(points) || points <= 0)
+            return 'ascension points must be a positive whole number';
+        if (player.towerLevel >= this.cfg.maxTowerLevel)
+            return 'already at the top of the Tower';
+        const cost = points * this.cfg.ascensionPointCost;
+        if (cost > player.money - this.committed(playerId))
+            return 'not enough money';
+        player.money -= cost;
+        player.towerProgress += points;
+        this.#emit('buy-ascension', `${player.name} buys ${points} ascension point${points === 1 ? '' : 's'} for $${cost}.`, {
+            player: playerId,
+            points,
+            cost,
         });
         return null;
     }
@@ -278,17 +639,49 @@ export class Match {
                 count += 1;
         return count;
     }
+    /** Bench capacity for this player: the base slots plus any Tower-level scaling. */
+    benchSlotsFor(player) {
+        return this.cfg.benchSlots + this.cfg.benchSlotsPerTowerLevel * player.towerLevel;
+    }
     /** Bench slots that are not taken and not promised to an auction being won. */
     freeBench(playerId) {
         const player = this.player(playerId);
-        return this.cfg.benchSlots - this.benchLoad(player) - this.pendingWins(playerId);
+        return this.benchSlotsFor(player) - this.benchLoad(player) - this.pendingWins(playerId);
     }
-    /** Bench slots a player's cards take. Every card takes one. A card can cost more as one of its costs. */
+    /**
+     * Bench slots a player's cards take. Every card takes one, and a card can
+     * cost more as one of its costs. An entry card takes none: it is the shape
+     * of the arena its fighter brings, not a card to play, so it does not make
+     * the bench heavy.
+     */
     benchLoad(player) {
-        return player.bench.reduce((sum, unit) => sum + 1 + benchSlotsCost(unit.card.costs), 0);
+        return player.bench.reduce((sum, unit) => sum + (isEntryCard(unit.card) ? 0 : 1 + benchSlotsCost(unit.card.costs)), 0);
     }
     ascendCost(level) {
         return this.cfg.ascendBaseCost * (level + 1);
+    }
+    /** Victory reward for defeating a player whose Tower level was `loserLevel`. */
+    victoryReward(loserLevel) {
+        const level = Math.max(0, Math.floor(loserLevel));
+        return {
+            money: Math.max(0, this.cfg.victoryMoneyBase + this.cfg.victoryMoneyPerLoserLevel * level),
+            ascension: Math.max(0, this.cfg.victoryAscensionBase + this.cfg.victoryAscensionPerLoserLevel * level),
+        };
+    }
+    /** Whether this loser is subject to the bottom-of-the-Tower over-half-full-bench life loss. */
+    losesLifeForBottomLoss(loser) {
+        if (this.cfg.bottomLossLifeOverHalfBench <= 0)
+            return false;
+        if (loser.towerLevel !== 0)
+            return false;
+        return this.benchLoad(loser) * 2 > this.benchSlotsFor(loser);
+    }
+    /**
+     * Whether a duel loser standing on `loserLevel` loses a life for being beaten
+     * by a rival standing on `winnerLevel`. Only a loss to someone lower counts.
+     */
+    losesLifeForUpsetLoss(loserLevel, winnerLevel) {
+        return this.cfg.upsetLossLife > 0 && loserLevel > winnerLevel;
     }
     maxTowerLevel() {
         return this.players.reduce((best, p) => (p.eliminated ? best : Math.max(best, p.towerLevel)), 0);
@@ -321,21 +714,69 @@ export class Match {
     // ---------- Internals ----------
     #setup() {
         const count = this.cfg.playerCount;
-        const cast = count <= this.content.characters.size
-            ? this.rng.shuffle([...this.content.characters.values()])
-            : [...this.content.characters.values()];
+        const baseCast = [...this.content.characters.values()];
+        const human = this.#options.human;
+        const humanId = this.humanPlayerId;
+        let humanCharacter;
+        let starterOverride;
+        let seatCast;
+        if (human !== undefined && humanId !== null) {
+            starterOverride = human.starterCards;
+            let botPool = baseCast;
+            if (human.character !== undefined) {
+                humanCharacter = human.character;
+                this.content.register(humanCharacter);
+                botPool = baseCast.filter((character) => character.id !== humanCharacter?.id);
+            }
+            else if (human.archetype !== undefined) {
+                humanCharacter = archetypeFighter(human.archetype).character;
+                this.content.register(humanCharacter);
+            }
+            else if (human.random === true) {
+                const random = randomFighter(this.rng, 1000 + humanId, 'varied');
+                humanCharacter = { ...random.character, id: `random:${humanId}`, title: 'Uncoloured', colorless: true };
+                this.content.register(humanCharacter);
+            }
+            else if (human.characterId !== undefined) {
+                humanCharacter = this.content.characters.get(human.characterId);
+                if (!humanCharacter)
+                    throw new Error(`Unknown human character: ${human.characterId}`);
+                botPool = baseCast.filter((character) => character.id !== humanCharacter?.id);
+            }
+            else {
+                const shuffled = this.rng.shuffle(baseCast);
+                humanCharacter = shuffled[0];
+                botPool = baseCast.filter((character) => character.id !== humanCharacter?.id);
+            }
+            const shuffledPool = this.rng.shuffle(botPool);
+            const others = [...shuffledPool, ...baseCast];
+            let otherIndex = 0;
+            seatCast = [];
+            for (let i = 0; i < count; i++) {
+                if (i === humanId)
+                    seatCast.push(humanCharacter);
+                else
+                    seatCast.push(others[otherIndex++ % Math.max(1, others.length)]);
+            }
+        }
+        else {
+            const cast = count <= baseCast.length ? this.rng.shuffle(baseCast) : baseCast;
+            seatCast = [];
+            for (let i = 0; i < count; i++)
+                seatCast.push(cast[i % cast.length]);
+        }
         for (let i = 0; i < count; i++) {
-            const character = cast[i % cast.length];
-            const unit = this.#starterUnit(character);
+            const character = seatCast[i];
+            const bench = this.#starterUnits(character, human !== undefined && i === humanId ? starterOverride : undefined);
             this.players.push({
                 id: i,
-                name: `P${i + 1}`,
+                name: human !== undefined && i === humanId ? (human.name ?? 'You') : `P${i + 1}`,
                 characterId: character.id,
                 money: this.cfg.startingMoney,
                 lives: this.cfg.lives,
                 towerLevel: 0,
                 towerProgress: 0,
-                bench: [unit],
+                bench,
                 summons: [],
                 isAuctioneer: false,
                 eliminated: false,
@@ -359,51 +800,58 @@ export class Match {
         this.auctioneerId = player.id;
         this.#emit('auctioneer', `${player.name} is the auctioneer.`, { player: player.id });
     }
+    /** A starter card, the character's entry card and its signature actions, all held as ordinary bench cards. */
+    #starterUnits(character, override) {
+        if (override !== undefined) {
+            return override.map((example) => ({
+                id: this.#nextUnitId++,
+                card: cardOfExample(example),
+                level: 1,
+                xp: 0,
+                lastAuctionValue: 0,
+            }));
+        }
+        const units = [this.#starterUnit(character)];
+        // The entry card of the character's colour reshapes the arena at the start
+        // of every duel, for as long as the player keeps it on the bench.
+        const entry = character.colorless === true ? undefined : this.content.entryOf(character.primary);
+        if (entry !== undefined)
+            units.push({ id: this.#nextUnitId++, card: cardOfExample(entry), level: 1, xp: 0, lastAuctionValue: 0 });
+        for (const action of this.content.signatureOf(character.id)) {
+            units.push({ id: this.#nextUnitId++, card: cardOfExample(action), level: 1, xp: 0, lastAuctionValue: 0 });
+        }
+        return units;
+    }
     /**
      * One foundational card in the character's own colour, generated like any
-     * other, so that round one is not fought bare-handed.
+     * other, so that round one is not fought bare-handed. An uncoloured fighter
+     * gets a random-colour starter instead.
      */
     #starterUnit(character) {
-        const card = generateCard(this.rng, this.content.examples, { towerLevel: 0, color: character.primary, tier: 'foundational' });
+        const card = generateCard(this.rng, this.content.examples, {
+            towerLevel: 0,
+            tier: 'foundational',
+            ...(character.colorless === true ? {} : { color: character.primary }),
+        });
         return { id: this.#nextUnitId++, card, level: 1, xp: 0, lastAuctionValue: 0 };
     }
     #runRound() {
-        this.round += 1;
-        this.phase = 'auction';
-        this.#lifeLostThisRound = false;
-        for (const p of this.players) {
-            p.wonExternalThisRound = false;
-            if (p.eliminated)
-                continue;
-            const income = (p.bench.length + p.summons.length) * this.cfg.incomePerUnit;
-            p.money += income;
-            this.#emit('income', `${p.name} earns ${income} from ${p.bench.length + p.summons.length} units.`, {
-                player: p.id,
-                amount: income,
-            });
-        }
-        const auctioneer = this.auctioneerId === null ? null : this.player(this.auctioneerId);
-        this.#emit('round-start', auctioneer ? `Round ${this.round}. ${auctioneer.name} is the auctioneer.` : `Round ${this.round}.`, { round: this.round, auctioneer: this.auctioneerId ?? -1 });
+        this.beginRound();
         this.#runAuction();
         if (this.active().length > 1)
-            this.#runCombat();
-        this.#collapseCheck();
+            this.runCombat();
+        this.finishRound();
     }
     #runAuction() {
-        const start = this.tick;
-        for (let t = 0; t < this.cfg.auctionTicks; t++) {
-            this.tick = start + t;
-            if (this.rng.chance(this.cfg.lotArrivalPerMille)) {
-                this.#openLot(makeUnit(this.content, this.rng, this.#nextUnitId++, this.maxTowerLevel()), null, null, true);
-            }
-            this.#controller.act(this);
-            for (const lot of [...this.lots]) {
-                if (lot.bids.length > 0 && this.tick - lot.lastBidTick >= this.cfg.bidGapTicks)
-                    this.#settle(lot);
-            }
+        if (this.cfg.auctionTicks <= 0) {
+            this.#auctionActive = false;
+            this.tick = this.#auctionStartTick;
+            this.#closeAuction();
+            return;
         }
-        this.tick = start + this.cfg.auctionTicks;
-        this.#closeAuction();
+        while (this.stepAuction()) {
+            // Each step processes one auction tick and settles quiet lots.
+        }
     }
     #closeAuction() {
         for (const lot of [...this.lots]) {
@@ -417,26 +865,27 @@ export class Match {
             this.#descend(auctioneer, 'won no auction this round');
         }
     }
-    /** A lot nobody bid on by the end of a round. After two such rounds in a row it is destroyed. */
+    /**
+     * A lot nobody bid on when the auction closes leaves the auction: the card is
+     * lost. Nobody descends or loses a life for it, whoever introduced it. A lot
+     * that opened less than one bid gap before the close has not had a fair
+     * chance, so it waits for the next round instead.
+     */
     #passUnbid(lot) {
-        lot.bidlessRounds += 1;
-        if (lot.bidlessRounds < 2) {
-            this.#emit('lot-passed', `No bids on ${lot.unit.card.name}. It stays for another round.`, {
+        if (this.tick - lot.openedTick < this.cfg.bidGapTicks) {
+            lot.bidlessRounds += 1;
+            this.#emit('lot-passed', `No bids on ${lot.unit.card.name}. It opened late and waits for another round.`, {
                 lot: lot.id,
                 unit: lot.unit.id,
             });
             return;
         }
         this.#removeLot(lot);
-        this.#emit('unit-destroyed', `${lot.unit.card.name} went unbid for two rounds and is destroyed.`, {
+        this.#emit('unit-destroyed', `${lot.unit.card.name} went unbid and is removed from the auction.`, {
             lot: lot.id,
             unit: lot.unit.id,
             introducedBy: lot.introducerId ?? -1,
         });
-        // An auctioneer whose own offering goes unsold pays for it, if they still hold the role.
-        if (lot.introducerId !== null && lot.introducerId === this.auctioneerId) {
-            this.#descend(this.player(lot.introducerId), 'a unit they introduced went unbid for two rounds');
-        }
     }
     #settle(lot) {
         const top = this.topBid(lot);
@@ -621,52 +1070,10 @@ export class Match {
      * The loser of each duel is checkmated and leaves the round. The last player
      * left wins the round and becomes the auctioneer.
      */
-    #runCombat() {
-        this.phase = 'combat';
-        const standing = new Set(this.active().map((p) => p.id));
-        const waveCount = this.players.length;
-        for (let wave = 1; wave <= waveCount && standing.size > 1; wave++) {
-            this.#emit('wave', `Wave ${wave}: ${standing.size} players standing.`, { wave, standing: standing.size });
-            for (const attackerId of this.rng.shuffle([...standing])) {
-                if (!standing.has(attackerId))
-                    continue;
-                const defenderId = this.#controller
-                    .rankTargets(this, attackerId)
-                    .find((id) => id !== attackerId && standing.has(id));
-                if (defenderId === undefined)
-                    continue;
-                const attacker = this.player(attackerId);
-                const defender = this.player(defenderId);
-                const outcome = this.#resolver(attacker, defender, this.content, this.rng);
-                const loser = this.player(outcome.loserId);
-                const winner = this.player(outcome.winnerId);
-                const battleIndex = outcome.battle === undefined ? -1 : this.battles.length;
-                if (outcome.battle !== undefined)
-                    this.battles.push(outcome.battle);
-                standing.delete(loser.id);
-                const decided = outcome.reason === 'checkmate'
-                    ? 'checkmates'
-                    : outcome.reason === 'stalemate'
-                        ? 'beats on health left'
-                        : outcome.reason === 'draw'
-                            ? 'is given, as defender, a drawn duel against'
-                            : 'beats';
-                this.#emit('duel', `${winner.name} ${decided} ${loser.name}.`, {
-                    attacker: attacker.id,
-                    defender: defender.id,
-                    winner: winner.id,
-                    loser: loser.id,
-                    attackerPower: outcome.attackerPower,
-                    defenderPower: outcome.defenderPower,
-                    reason: DUEL_REASON[outcome.reason],
-                    ...(battleIndex < 0 ? {} : { battle: battleIndex }),
-                });
-                if (this.cfg.checkmateCostsLife)
-                    this.#loseLife(loser, 'checkmated');
-                this.#applyPlayedCards(winner, loser, outcome.played);
-                this.#gainFromVictory(winner, outcome.played);
-            }
-        }
+    #finishCombat() {
+        this.#combatActive = false;
+        this.#combatPending = null;
+        const standing = this.#combatStanding;
         let roundWinner;
         if (standing.size === 1) {
             roundWinner = this.player([...standing][0]);
@@ -768,7 +1175,7 @@ export class Match {
                     return;
                 const takenName = taken.card.name;
                 named.bench.splice(named.bench.indexOf(taken), 1);
-                if (effect.mode === 'take' && this.benchLoad(other) + 1 <= this.cfg.benchSlots) {
+                if (effect.mode === 'take' && this.benchLoad(other) + 1 <= this.benchSlotsFor(other)) {
                     other.bench.push(taken);
                     this.#emit('after-duel', `${other.name} takes ${takenName} from ${named.name} after the duel, from ${name} that ${owner.name} played.`, {
                         player: named.id,
@@ -856,4 +1263,12 @@ export function unitStrength(unit, perLevel) {
 /** The extra bench slots a card's costs make it take. */
 export function benchSlotsCost(costs) {
     return costs.reduce((sum, cost) => sum + (cost.kind === 'bench-slots' ? cost.slots : 0), 0);
+}
+/** Intrinsic value of a card that has never been bought at auction, from rarity and level. */
+export function cardIntrinsicValue(unit) {
+    return RARITY_WEIGHT[unit.card.rarity] * 10 * unit.level;
+}
+/** Value a deleted card refunds and turns into experience: its last auction price, or its intrinsic value. */
+export function deletionValue(unit) {
+    return unit.lastAuctionValue > 0 ? unit.lastAuctionValue : cardIntrinsicValue(unit);
 }
