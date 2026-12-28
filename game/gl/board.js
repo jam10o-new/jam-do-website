@@ -683,6 +683,69 @@ export class BoardView {
     return { x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t + Math.sin(Math.PI * t) * lift, z: from.z + (to.z - from.z) * t };
   }
 
+  /** A fighter's board-space point from a frame position, lifted to the crystal the way `fighterPoints` are. */
+  boardPoint(position) {
+    return { x: position.x / UNIT, y: position.y / UNIT + 0.95, z: position.z / UNIT };
+  }
+
+  /** The eye on a fighter's sight line for a board-space fighter point. */
+  eyePoint(point) {
+    return { x: point.x, y: point.y - 0.84 + EYE, z: point.z };
+  }
+
+  /** A point a fraction of the way from one board point to another. */
+  alongPoint(from, to, fraction) {
+    return {
+      x: from.x + (to.x - from.x) * fraction,
+      y: from.y + (to.y - from.y) * fraction,
+      z: from.z + (to.z - from.z) * fraction,
+    };
+  }
+
+  /**
+   * Where a card's flight is stopped before its target: the first solid ground
+   * on the sight line when the line is blocked, or the edge of the card's reach
+   * when the target is out of range. Both are found on the anchored line from
+   * the casting point to the target's application point. Null when the card
+   * reaches its target.
+   */
+  flightLimit(from, to, item) {
+    const offReach = item.withinReach === false;
+    const blocked = item.sight === 'blocked';
+    if (!offReach && !blocked) return null;
+    let fraction = 1;
+    let stop = null;
+    if (blocked) {
+      const hit = this.sightBlock(this.eyePoint(from), this.eyePoint(to));
+      if (hit) {
+        const span = Math.hypot(to.x - from.x, to.z - from.z);
+        const at = span > 0 ? Math.hypot(hit.x - from.x, hit.z - from.z) / span : 0;
+        if (at > 0 && at < fraction) {
+          fraction = at;
+          stop = this.alongPoint(from, to, at);
+        }
+      }
+    }
+    if (offReach) {
+      const range = item.rangeUnits;
+      const span = Math.hypot(to.x - from.x, to.z - from.z);
+      if (range > 0 && span > range) {
+        const at = range / span;
+        if (at < fraction) {
+          fraction = at;
+          stop = this.alongPoint(from, to, at);
+        }
+      } else if (stop === null) {
+        // The target lies inside the reach measured from the casting point
+        // (the caster can still be out of range on the application tick):
+        // keep rendering the shot, falling short as before.
+        fraction = 0.72;
+        stop = this.alongPoint(from, to, 0.72);
+      }
+    }
+    return stop ? { fraction, point: stop } : null;
+  }
+
   /**
    * Where solid ground first cuts the line of sight between two eyes, or null
    * when the line is clear. The eyes are in board units. The march follows the
@@ -719,7 +782,14 @@ export class BoardView {
     for (const item of frame.inFlight ?? []) {
       const info = this.scene.placed ? this.scene.placed.get(item.seq) : null;
       const teleporting = (item.kinds ?? []).some((kind) => kind === 'teleport' || kind === 'teleport-random');
-      list.push({ ...item, teleporting, needsVisibility: info ? info.needsVisibility : false, withinReach: info ? info.withinReach : null, sight: info ? info.sight : null, rangeUnits: info ? info.rangeUnits : null });
+      list.push({
+        ...item,
+        teleporting,
+        needsVisibility: info ? info.needsVisibility : (item.needsVisibility ?? false),
+        withinReach: info ? info.withinReach : (item.withinReach ?? null),
+        sight: info ? info.sight : (item.sight ?? null),
+        rangeUnits: info ? info.rangeUnits : (item.rangeUnits ?? null),
+      });
     }
     return list;
   }
@@ -732,18 +802,15 @@ export class BoardView {
    */
   drawSightLine(ctx, from, to, project, item, time) {
     const color = HEX[item.color] || '#ffffff';
-    const eyeA = { x: from.x, y: from.y - 0.84 + EYE, z: from.z };
-    const eyeB = { x: to.x, y: to.y - 0.84 + EYE, z: to.z };
+    const eyeA = this.eyePoint(from);
+    const eyeB = this.eyePoint(to);
     const a = project(eyeA.x, eyeA.y, eyeA.z);
     if (!a) return;
     const offReach = item.withinReach === false;
     const blocked = item.sight === 'blocked';
     const hidden = item.sight === 'hidden';
-    let end = eyeB;
-    let block = null;
-    if (blocked) block = this.sightBlock(eyeA, eyeB);
-    if (block) end = block;
-    else if (offReach) end = this.arcPoint(eyeA, eyeB, 0.72, 0);
+    const limit = this.flightLimit(from, to, item);
+    const end = limit ? this.eyePoint(limit.point) : eyeB;
     const b = project(end.x, end.y, end.z);
     const tone = blocked || offReach ? T.bad : hidden ? T.muted : item.color && HEX[item.color] ? color : T.cyan;
     ctx.save();
@@ -913,29 +980,37 @@ export class BoardView {
     const inFlight = this.flights(frame);
     if (inFlight.length === 0) return;
     const displayTick = frame.tick + alpha;
+    // A projectile's path is fixed when it is cast: it leaves where its caster
+    // stood on the casting step and flies to where its target will stand on
+    // the application step. It does not chase the fighters' live positions.
+    const anchorsOf = (item) => {
+      const from = item.origin ? this.boardPoint(item.origin) : points[item.owner];
+      const to = item.destination ? this.boardPoint(item.destination) : points[item.target] ?? from;
+      return { from, to };
+    };
     const targeted = (item) => item.target !== undefined && item.target !== item.owner && points[item.owner] && points[item.target];
     // Every line first, so the things travelling along them sit on top.
     for (const item of inFlight) {
       if (!targeted(item)) continue;
-      const to = points[item.target];
+      const { from, to } = anchorsOf(item);
+      if (!from || !to) continue;
       if (item.teleporting) continue;
-      this.drawSightLine(ctx, points[item.owner], to, project, item, this.time);
+      this.drawSightLine(ctx, from, to, project, item, this.time);
     }
     for (const item of inFlight) {
-      const from = points[item.owner];
-      const to = points[item.target] ?? from;
+      const { from, to } = anchorsOf(item);
       if (!from || !to) continue;
       const color = HEX[item.color] || '#ffffff';
-      const offReach = item.withinReach === false;
-      const blocked = item.sight === 'blocked';
-      const dist = Math.hypot(to.x - from.x, to.z - from.z);
+      // A shot that cannot reach its target or cannot see it still flies, and
+      // stops at the range boundary or the object it would have intersected.
+      const limit = this.flightLimit(from, to, item);
+      const end = limit ? limit.point : to;
+      const dist = Math.hypot(end.x - from.x, end.z - from.z);
       const lift = 0.6 + Math.min(6, dist * 0.08);
       const span = Math.max(1, item.dueTick - item.fromTick);
       const progress = item.dueTick <= item.fromTick ? 1 : clamp((displayTick - item.fromTick) / span, 0, 1);
-      // A card that cannot reach its target, or cannot see it, falls short of it.
-      const reach = offReach ? 0.72 : 1;
       const projectAt = (t) => {
-        const at = this.arcPoint(from, to, t * reach, lift * (offReach ? 0.6 : 1));
+        const at = this.arcPoint(from, end, t, lift);
         return project(at.x, at.y, at.z);
       };
       const samples = 14;

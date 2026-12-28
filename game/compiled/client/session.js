@@ -474,8 +474,12 @@ export function settleRevision(session) {
             return;
     }
 }
-/** Cards placed on the timeline but not resolved yet on this tick. */
-function inFlightAt(tick, timeline, cardOf) {
+/**
+ * Cards placed on the timeline but not resolved yet on this tick. Each flight
+ * also carries the two fixed points its path connects: where its caster stood
+ * on the casting step, and where its target will be on the application step.
+ */
+function inFlightAt(tick, timeline, cardOf, fighterAt) {
     const list = [];
     for (const placed of timeline) {
         if (placed.cardId === null)
@@ -484,28 +488,43 @@ function inFlightAt(tick, timeline, cardOf) {
             continue;
         const spec = cardOf(placed.cardId);
         const span = placed.tick - placed.placedAt;
+        const target = (cardTargetsFoe(spec) ? 1 - placed.owner : placed.owner);
+        const origin = fighterAt(placed.placedAt, placed.owner);
+        const destination = fighterAt(placed.tick, target);
         list.push({
             seq: placed.seq,
             owner: placed.owner,
             name: spec?.name ?? placed.cardId,
             color: spec?.color ?? null,
             kinds: effectKinds(spec),
-            target: cardTargetsFoe(spec) ? 1 - placed.owner : placed.owner,
+            target,
             fromTick: placed.placedAt,
             dueTick: placed.tick,
             progress: span <= 0 ? 1000 : Math.min(1000, Math.floor(((tick - placed.placedAt) * 1000) / span)),
+            ...(origin ? { origin } : {}),
+            ...(destination ? { destination } : {}),
         });
     }
     return list;
 }
+/** Snapshot lookup for the positions a flight's cast and application steps refer to. */
+function fighterPointAt(stateAt) {
+    return (tick, side) => {
+        const fighter = stateAt(tick).fighters[side];
+        return fighter ? { x: fighter.x, y: fighter.y, z: fighter.z } : undefined;
+    };
+}
 /** Outcomes grouped by the frame that shows them (resolution due at tick t is visible on frame t + 1). */
-function resolvedFrames(outcomes, timeline, cardOf) {
+function resolvedFrames(outcomes, timeline, cardOf, fighterAt) {
     const bySeq = new Map(timeline.map((placed) => [placed.seq, placed]));
     const byFrame = new Map();
     for (const outcome of outcomes) {
         const placed = bySeq.get(outcome.seq);
         const spec = placed && placed.cardId !== null ? cardOf(placed.cardId) : undefined;
         const frameTick = outcome.tick + 1;
+        const target = (cardTargetsFoe(spec) ? 1 - outcome.owner : outcome.owner);
+        const origin = placed ? fighterAt(placed.placedAt, placed.owner) : undefined;
+        const destination = placed ? fighterAt(placed.tick, target) : undefined;
         const list = byFrame.get(frameTick) ?? [];
         list.push({
             seq: outcome.seq,
@@ -513,11 +532,14 @@ function resolvedFrames(outcomes, timeline, cardOf) {
             color: spec?.color ?? null,
             name: spec?.name ?? 'burn',
             kinds: effectKinds(spec),
-            target: cardTargetsFoe(spec) ? 1 - outcome.owner : outcome.owner,
+            target,
             result: outcome.result,
             cause: outcome.cause,
             damage: outcome.damage,
             paradox: outcome.paradox,
+            rangeUnits: spec?.rangeUnits ?? null,
+            ...(origin ? { origin } : {}),
+            ...(destination ? { destination } : {}),
         });
         byFrame.set(frameTick, list);
     }
@@ -712,7 +734,8 @@ export function framesOf(session) {
     let previousTerrain = startTerrain;
     let previousTops = topsOf(startTerrain);
     const cardOf = (id) => session.cards.get(id);
-    const resolved = resolvedFrames(battle.outcomes, battle.timeline, cardOf);
+    const fighterAt = fighterPointAt((tick) => battle.stateAt(tick));
+    const resolved = resolvedFrames(battle.outcomes, battle.timeline, cardOf, fighterAt);
     for (let tick = 0; tick <= battle.setup.durationTicks; tick++) {
         const view = battle.stateAt(tick);
         const frame = {
@@ -733,7 +756,7 @@ export function framesOf(session) {
             fields: view.fields.map(fieldView),
             constructs: view.constructs.map(constructView),
         };
-        const inFlight = inFlightAt(tick, battle.timeline, cardOf);
+        const inFlight = inFlightAt(tick, battle.timeline, cardOf, fighterAt);
         if (inFlight.length > 0)
             frame.inFlight = inFlight;
         const resolvedNow = resolved.get(tick);
@@ -1069,7 +1092,9 @@ export function replayFromRecord(input) {
     let previousTerrain = start;
     let previousTops = start ? topsOf(start) : [];
     const cardOf = (id) => cards.get(id);
-    const resolved = resolvedFrames(outcomes, timeline, cardOf);
+    const lastState = Math.max(0, sim.states.length - 1);
+    const fighterAt = fighterPointAt((tick) => sim.states[Math.max(0, Math.min(Math.floor(tick), lastState))]);
+    const resolved = resolvedFrames(outcomes, timeline, cardOf, fighterAt);
     const frames = sim.states.map((state, tick) => {
         const frame = {
             tick,
@@ -1089,7 +1114,7 @@ export function replayFromRecord(input) {
             fields: state.fields.map(fieldView),
             constructs: state.constructs.map(constructView),
         };
-        const inFlight = inFlightAt(tick, timeline, cardOf);
+        const inFlight = inFlightAt(tick, timeline, cardOf, fighterAt);
         if (inFlight.length > 0)
             frame.inFlight = inFlight;
         const resolvedNow = resolved.get(tick);

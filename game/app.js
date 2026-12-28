@@ -1767,7 +1767,18 @@ function emitFrameFx(index, backwards = false) {
       // A card that did nothing says why, where the rule failed.
       const why = String(event.cause ?? '');
       const tag = { range: 'OUT OF RANGE', blocked: 'LINE OF SIGHT BLOCKED', hidden: 'TARGET HIDDEN', vision: 'VISION WARPED', interrupted: 'INTERRUPTED', locked: 'LOCKED', 'dead': 'CASTER DOWN', 'no-target': 'NO TARGET', condition: 'CONDITION NOT MET' }[why] ?? 'FIZZLED';
-      const spot = why === 'range' && from && to ? battleBoard.arcPoint(from, to, 0.72, 0.5) : why === 'blocked' && from && to ? battleBoard.sightBlock({ x: from.x, y: from.y - 0.84 + 1.5, z: from.z }, { x: to.x, y: to.y - 0.84 + 1.5, z: to.z }) : null;
+      // A range or sight fizzle reads where the projectile stopped on its
+      // anchored cast-to-application path.
+      const flightFrom = event.origin ? battleBoard.boardPoint(event.origin) : from;
+      const flightTo = event.destination ? battleBoard.boardPoint(event.destination) : to;
+      const limit = (why === 'range' || why === 'blocked') && flightFrom && flightTo
+        ? battleBoard.flightLimit(flightFrom, flightTo, {
+            withinReach: why === 'range' ? false : null,
+            sight: why === 'blocked' ? 'blocked' : null,
+            rangeUnits: event.rangeUnits ?? null,
+          })
+        : null;
+      const spot = limit ? limit.point : null;
       let anchor = at;
       if (spot) {
         const rect = $('battleShell').getBoundingClientRect();
