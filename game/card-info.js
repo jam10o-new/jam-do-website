@@ -48,6 +48,8 @@ export const TOOLTIPS = {
   'harvest-chroma': "Extracts Chroma from Chroma-bearing terrain in a radius and adds it to the caster's Chroma pool, unless Chroma gain is suppressed there.",
   'build-bridge': 'Creates a solid bridge from the caster toward the opponent, with the listed length and width.',
   'build-structure': 'Creates a solid structure at the target point with the listed width and height.',
+  'raise-terrain': 'Structure creation that catches: a stone platform is laid in the space directly under the target’s feet. A fighter standing on ground is unaffected; one falling over nothing lands on it and takes the damage of its whole fall.',
+  'shift-terrain': 'Mass movement: the ground under the target sinks by the listed depth along a scar. What sinks below the arena is lost, so a thin tile is opened through and a fighter standing there falls.',
   'anti-chroma-field': 'Creates a field that suppresses Chroma gain inside its radius for a duration and drains 1 ambient Chroma each tick.',
   invulnerable: 'The caster cannot take damage for the duration.',
   'void-ward': 'The caster ignores falling damage and may walk across voids for the duration.',
@@ -63,7 +65,8 @@ export const TOOLTIPS = {
   'tick-duration': 'The effect lasts for the listed number of ticks (eight ticks per second while playing).',
 
   // Entry terms
-  entry: 'An entry card is never placed on the timeline. Before the first tick of every duel it reshapes the arena on its fighter’s side, and its Soul cost is paid from that fighter’s starting Soul. On a match bench it is kept from duel to duel until it leaves the bench.',
+  entry: 'An entry effect is never placed on the timeline. Before the first tick of every duel it reshapes the arena on its fighter’s side, building a great deal and able to build ground out over the sky around the tile. On a match bench it is kept from duel to duel until it leaves the bench.',
+  'on-entry': 'A card that resolves on entry is put on the timeline at the first tick by the engine, before anything a player places, and is never placed itself. Its costs are paid and its effects happen there: it may be an on-entry passive, cast or construct, and it may be used up for the duel or lost from the bench for the match.',
 
   // Passive terms
   movement: 'How a passive fighter moves without being given a card: approach, retreat, orbit, spiral, hold position, or patrol fixed waypoints.',
@@ -162,6 +165,8 @@ const EFFECT_LABELS = {
   'harvest-chroma': 'Harvest Chroma',
   'build-bridge': 'Build bridge',
   'build-structure': 'Build structure',
+  'raise-terrain': 'Catch platform',
+  'shift-terrain': 'Ground shift',
   'anti-chroma-field': 'Anti-Chroma field',
   invulnerable: 'Invulnerable',
   'void-ward': 'Void ward',
@@ -533,6 +538,12 @@ function describeEffect(effect, level, color, weakStrength = 1000) {
       if (delay) parts.push(delay);
       break;
     }
+    case 'raise-terrain':
+      parts.push(seg(`lays a stone platform ${formatNumber(effect.widthUnits ?? 5)}u wide and ${formatNumber(effect.depthUnits ?? 2)} layers thick directly under the target, wherever it is`));
+      break;
+    case 'shift-terrain':
+      parts.push(seg(`sinks the ground ${formatNumber(effect.lengthUnits ?? 9)}u along and ${formatNumber(effect.widthUnits ?? 5)}u across under the target by ${formatNumber(effect.depthUnits ?? 4)} layers`));
+      break;
     case 'build-structure': {
       parts.push(seg(`builds a solid structure ${formatNumber(effect.widthUnits)}u wide and ${formatNumber(effect.heightUnits)}u tall at the target point`));
       const delay = delayPart(effect);
@@ -1074,9 +1085,12 @@ export function describeCard(card) {
   const passiveEntries = card.passiveSpec ? describePassive(card.passiveSpec, displayLevel) : [];
   const burnEntries = describeBurn(card.burn);
   // An entry card reshapes the arena before the first tick and is never placed.
-  const entryEntries = card.entry
-    ? [{ term: 'entry', label: 'At the start of every duel', value: seg(card.entry.description || 'Reshapes the arena before the battle starts.') }]
-    : [];
+  const entryEntries =
+    card.kind === 'entry'
+      ? [
+          { term: 'on-entry', label: 'On entry', value: seg(card.entry ? card.entry.description || 'Reshapes the arena before the battle starts.' : 'Resolves as its fighter enters, on the first tick, before anything can be placed. Its effects above happen then.') },
+        ]
+      : [];
 
   const sections = [];
   sections.push({ id: 'costs', title: 'Costs and prerequisites', entries: costEntries });

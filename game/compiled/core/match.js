@@ -34,6 +34,7 @@ export const DEFAULT_CONFIG = {
     bottomLossLifeOverHalfBench: 1,
     victoryDecisivenessBonus: 1000,
     upsetLossLife: 1,
+    verticalLifeDamagePerLevel: 1,
 };
 /** Whether a card is an entry card: one that reshapes the arena before the first tick and is never played. */
 export function isEntryCard(card) {
@@ -282,6 +283,11 @@ export class Match {
         const winnerTowerLevel = winner.towerLevel;
         const bottomBenchPenalty = this.losesLifeForBottomLoss(loser);
         const upsetPenalty = this.losesLifeForUpsetLoss(loserTowerLevel, winnerTowerLevel);
+        // The outcome's life damage: the fixed penalties above, plus a term for the
+        // vertical distance between the two players on the Tower. The further apart
+        // they stand, the harder the defeat lands.
+        const verticalDistance = Math.abs(loserTowerLevel - winnerTowerLevel);
+        const verticalLifeDamage = Math.max(0, Math.floor(verticalDistance * this.cfg.verticalLifeDamagePerLevel));
         if (outcome.carry?.attacker !== undefined)
             this.#duelCarry.set(attacker.id, outcome.carry.attacker);
         if (outcome.carry?.defender !== undefined)
@@ -323,6 +329,26 @@ export class Match {
                 this.#loseLife(loser, 'lost a duel to a rival standing lower on the Tower');
             }
         }
+        if (verticalLifeDamage > 0 && !loser.eliminated) {
+            const levels = verticalDistance === 1 ? 'level' : 'levels';
+            for (let i = 0; i < verticalLifeDamage && !loser.eliminated; i++) {
+                this.#loseLife(loser, `lost a duel to a rival standing ${verticalDistance} Tower ${levels} away`);
+            }
+        }
+    }
+    /**
+     * The life damage a duel outcome deals the loser, before after-duel card
+     * effects: the fixed defeat penalties, plus the vertical distance between
+     * the two players on the Tower, one life per level apart by default.
+     */
+    duelLifeDamage(loser, winner) {
+        let damage = 0;
+        if (this.losesLifeForBottomLoss(loser))
+            damage += this.cfg.bottomLossLifeOverHalfBench;
+        if (this.losesLifeForUpsetLoss(loser.towerLevel, winner.towerLevel))
+            damage += this.cfg.upsetLossLife;
+        damage += Math.max(0, Math.floor(Math.abs(loser.towerLevel - winner.towerLevel) * this.cfg.verticalLifeDamagePerLevel));
+        return Math.max(0, damage);
     }
     /**
      * How decisively a duel was won, as a share in per-mille of the victory

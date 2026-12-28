@@ -1,4 +1,4 @@
-import { battleCosts, isAfterBattle, isEntry, isPassive } from './composition.js';
+import { battleCosts, isAfterBattle, isEntry, isOnEntry, isPassive } from './composition.js';
 import { effectPoints } from './balance.js';
 const isUnlock = (cost) => cost.kind === 'unlock-level';
 /** Lead time by rarity, for a card with no cost of lead time. */
@@ -51,7 +51,8 @@ export function specOf(id, card, level = Number.MAX_SAFE_INTEGER) {
     const costs = battleCosts(card.costs);
     const passive = card.effects.find(isPassive);
     const entry = card.effects.find(isEntry);
-    let effects = card.effects.filter((effect) => !isPassive(effect) && !isAfterBattle(effect) && !isEntry(effect));
+    const marked = card.onEntry === true || card.effects.some(isOnEntry);
+    let effects = card.effects.filter((effect) => !isPassive(effect) && !isAfterBattle(effect) && !isEntry(effect) && !isOnEntry(effect));
     // The strongest effect in battle is the one an effect-level lock waits for.
     const waiting = card.costs.filter(isUnlock).filter((cost) => cost.level > level);
     let lockedUntilLevel;
@@ -64,6 +65,9 @@ export function specOf(id, card, level = Number.MAX_SAFE_INTEGER) {
             lockedUntilLevel = Math.min(...waiting.map((cost) => cost.level));
         }
     }
+    // A card marked for entry resolves then. A card with nothing but an entry
+    // effect also resolves then, so that it is on the timeline and pays its cost.
+    const atEntry = marked || (entry !== undefined && effects.length === 0);
     const targeted = effects.filter((effect) => TARGETED.has(effect.kind) ||
         (effect.kind === 'field' && effect.field.at === 'target') ||
         (effect.kind === 'construct' && effect.construct.at === 'target') ||
@@ -80,22 +84,25 @@ export function specOf(id, card, level = Number.MAX_SAFE_INTEGER) {
         name: card.name,
         color: card.color,
         rarity: card.rarity,
-        kind: entry ? 'entry' : card.art ? 'paradox-art' : passive ? 'passive' : 'active',
+        kind: atEntry ? 'entry' : card.art ? 'paradox-art' : passive ? 'passive' : 'active',
         consumable: costs.usedUp,
         energyCost: costs.energy,
         massCost: costs.mass,
         ...(costs.soul > 0 ? { soulCost: costs.soul } : {}),
         ...(costs.chromaticMass > 0 ? { chromaticMassCost: costs.chromaticMass } : {}),
         ...(costs.ambientChroma > 0 ? { ambientChromaCost: costs.ambientChroma } : {}),
-        cooldownTicks: costs.cooldown,
+        cooldownTicks: atEntry ? 0 : costs.cooldown,
         // A paradox art answers a paradox at once, so it is never placed ahead.
-        leadTicks: card.art || instant ? 0 : costs.leadTime > 0 ? costs.leadTime : LEAD_BY_RARITY[card.rarity],
-        rangeUnits: reach.length > 0 ? Math.max(...reach) : null,
-        needsVisibility: reach.length > 0,
+        // A card that resolves on entry is never placed at all, so it has no lead
+        // time, range or cooldown of its own.
+        leadTicks: atEntry || card.art || instant ? 0 : costs.leadTime > 0 ? costs.leadTime : LEAD_BY_RARITY[card.rarity],
+        rangeUnits: atEntry || reach.length === 0 ? null : Math.max(...reach),
+        needsVisibility: !atEntry && reach.length > 0,
         effects,
         repeats: card.repeats ?? null,
         passive: passive?.passive ?? null,
         entry: entry ? { plan: entry.plan } : null,
+        atEntry,
         burn: null,
         ...(lockedUntilLevel !== undefined ? { lockedUntilLevel } : {}),
         ...(weak ? { weakUntilLevel: { level: weak.level, permille: weak.permille } } : {}),

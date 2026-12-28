@@ -1,6 +1,6 @@
 import { archetypeFighter, randomFighter } from '../core/balance/fighters.js';
 import { Rng } from '../core/rng.js';
-import { COLORS, availability, botTurn, framesOf, handAvailability, handOverToBot, handQuickAvailability, namedFighter, replayFromRecord, settleRevision, startBattleBetween, stateOf, stepOf, stepsOf, } from './session.js';
+import { COLORS, availability, botTurn, framesOf, handAvailability, handOverToBot, handQuickAvailability, livePlayableOptionsStep, namedFighter, nearbyPlayable, replayFromRecord, settleRevision, spectateFinish, spectateTurn, startBattleBetween, startTutorialSession, stateOf, stepOf, stepsOf, } from './session.js';
 import { actMatch, advanceMatch, matchStateOf, startMatchSession, } from './match-session.js';
 function safe(run) {
     try {
@@ -68,7 +68,18 @@ export function createEngineHost() {
                     const botColor = request.opponent ?? COLORS[(COLORS.indexOf(playerColor) + 1) % COLORS.length];
                     bot = archetypeFighter(botColor);
                 }
-                const session = startBattleBetween(player, bot, seed);
+                const session = startBattleBetween(player, bot, seed, request.spectate === true);
+                const id = `s${nextSession++}`;
+                sessions.set(id, session);
+                return { session: id, state: stateOf(session, true) };
+            });
+        },
+        newTutorial(request = {}) {
+            return safe(() => {
+                const characterId = typeof request.character === 'string' ? request.character : '';
+                const session = startTutorialSession(characterId);
+                if (session === null)
+                    return { error: `no tutorial for character: ${characterId}` };
                 const id = `s${nextSession++}`;
                 sessions.set(id, session);
                 return { session: id, state: stateOf(session, true) };
@@ -96,6 +107,36 @@ export function createEngineHost() {
                 // per-step state instead.
                 const found = availability(session, String(cardId), tick === undefined ? null : tick);
                 return { tick: found.tick, error: found.playable ? null : found.reason };
+            });
+        },
+        nearbyPlayable(sessionId, cardId, fromTick, span) {
+            return safe(() => {
+                const session = sessionFor(sessionId);
+                if (!session)
+                    return { error: 'unknown session' };
+                if (!Number.isInteger(fromTick))
+                    return { error: 'tick must be an integer' };
+                const reach = span === undefined ? undefined : Math.max(1, Math.floor(Number(span) || 1));
+                return { ...nearbyPlayable(session, String(cardId), Number(fromTick), reach) };
+            });
+        },
+        liveOptions(sessionId) {
+            return safe(() => {
+                const session = sessionFor(sessionId);
+                if (!session)
+                    return { error: 'unknown session' };
+                const battle = session.battle;
+                const lastPlaced = battle.timeline[battle.timeline.length - 1];
+                const step = livePlayableOptionsStep(session, 12);
+                return {
+                    options: step.options,
+                    complete: step.complete,
+                    timelineVersion: lastPlaced ? lastPlaced.seq : 0,
+                    now: battle.now,
+                    phase: battle.phase,
+                    inCheck: battle.inCheck(session.playerSide),
+                    over: battle.over,
+                };
             });
         },
         playable(sessionId, tick = null) {
@@ -175,9 +216,25 @@ export function createEngineHost() {
                 const session = sessionFor(sessionId);
                 if (!session)
                     return { error: 'unknown session' };
-                if (session.battle.phase === 'live')
-                    botTurn(session);
                 return afterAction(session);
+            });
+        },
+        spectateTurn(sessionId) {
+            return safe(() => {
+                const session = sessionFor(sessionId);
+                if (!session)
+                    return { error: 'unknown session' };
+                spectateTurn(session);
+                return { state: stateOf(session) };
+            });
+        },
+        spectateFinish(sessionId) {
+            return safe(() => {
+                const session = sessionFor(sessionId);
+                if (!session)
+                    return { error: 'unknown session' };
+                spectateFinish(session);
+                return { state: stateOf(session, true) };
             });
         },
         pass(sessionId) {

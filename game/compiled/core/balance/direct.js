@@ -262,9 +262,9 @@ export function runDirectBattle(options) {
     const setup = {
         durationTicks: options.durationTicks ?? 300,
         fighters: [fighter(attacker, 0, options.attackerLoadout), fighter(defender, 1, options.defenderLoadout)],
-        // The duel is fought on a piece of the Tower that fell away. Which one is
-        // drawn like the rest of the battle, so a balance run sees all of them.
-        environment: options.environment ?? (ENVIRONMENTS[rng.intBelow(ENVIRONMENTS.length)]?.id ?? 'floor-slab'),
+        // The duel is fought on a broken tile of the Tower, generated from a seed
+        // drawn like the rest of the battle, so a balance run sees many tiles.
+        arenaSeed: options.arenaSeed ?? (1 + rng.intBelow(999_999)),
     };
     const battle = new Battle(setup, cards);
     const bots = new BattleBots(cards, { styles, archetypes, rng });

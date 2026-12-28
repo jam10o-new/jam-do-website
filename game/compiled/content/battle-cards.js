@@ -33,6 +33,7 @@ const PROTOTYPE = [
         repeats: null,
         passive: null,
         entry: null,
+        atEntry: false,
         burn: null,
     },
     {
@@ -53,6 +54,7 @@ const PROTOTYPE = [
         repeats: null,
         passive: null,
         entry: null,
+        atEntry: false,
         burn: null,
     },
     {
@@ -72,6 +74,7 @@ const PROTOTYPE = [
         repeats: null,
         passive: null,
         entry: null,
+        atEntry: false,
         burn: null,
     },
     {
@@ -92,6 +95,7 @@ const PROTOTYPE = [
         // In paradox the fighter flies: twice as fast, spiralling outward, at a cost in health.
         passive: { movement: move('orbit', 20), movementInParadox: move('spiral-out', 25), upkeepHealthInParadox: 2, speedBonusPermilleInParadox: 1000 },
         entry: null,
+        atEntry: false,
         burn: null,
     },
     {
@@ -112,6 +116,7 @@ const PROTOTYPE = [
         // Movement that ignores the opponent: the fighter walks between fixed points.
         passive: { movement: move('waypoint', 0), movementInParadox: null, upkeepHealthInParadox: 0, speedBonusPermilleInParadox: 0 },
         entry: null,
+        atEntry: false,
         burn: null,
     },
 ];

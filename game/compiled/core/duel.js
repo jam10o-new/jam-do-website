@@ -56,13 +56,17 @@ export function duelSetup(attacker, defender, content, options = {}) {
             fighters: [fighter(attacker, 'attacker'), fighter(defender, 'defender')],
             // The piece of the Tower the duel is fought on. A bench entry card reshapes it.
             environment: options.environment ?? ENVIRONMENTS[0]?.id ?? 'floor-slab',
+            arenaSeed: options.arenaSeed ?? 1,
+            ...(options.terrain === undefined ? {} : { terrain: options.terrain }),
         },
         cards,
         compositions,
     };
 }
-export function temporalDuel(attacker, defender, content, rng, carry, locks) {
-    return fightDuel(attacker, defender, content, rng, ['balanced', 'balanced'], undefined, carry, locks);
+export function temporalDuel(attacker, defender, content, rng, carry, locks, 
+/** A caller with its own ground for the duel, in place of a generated tile. */
+arena) {
+    return fightDuel(attacker, defender, content, rng, ['balanced', 'balanced'], undefined, carry, locks, arena);
 }
 /** A duel in which each fighter plays the archetype of its primary colour. */
 export const archetypeTemporalDuel = (attacker, defender, content, rng, carry) => {
@@ -73,10 +77,12 @@ export const archetypeTemporalDuel = (attacker, defender, content, rng, carry) =
         : [ARCHETYPE_OF_COLOR[attackerCharacter.primary], ARCHETYPE_OF_COLOR[defenderCharacter.primary]];
     return fightDuel(attacker, defender, content, rng, ['balanced', 'balanced'], archetypes, carry);
 };
-function fightDuel(attacker, defender, content, rng, styles, archetypes, carry, locks) {
+function fightDuel(attacker, defender, content, rng, styles, archetypes, carry, locks, arena) {
+    const arenaSeed = rng.intBelow(1_000_000);
     const { setup, cards } = duelSetup(attacker, defender, content, {
-        environment: ENVIRONMENTS[rng.intBelow(ENVIRONMENTS.length)]?.id ?? 'floor-slab',
+        arenaSeed,
         ...(carry === undefined ? {} : { carry }),
+        ...(arena === undefined ? {} : arena),
     });
     const battle = new Battle(setup, cards);
     const reserved = [];

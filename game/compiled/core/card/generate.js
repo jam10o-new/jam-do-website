@@ -1,6 +1,7 @@
 import { RARITIES } from '../types.js';
 import { ENTRY_LEVEL, RARITY_MID, RARITY_PAYS, costPoints, effectPoints, isResourceCost, paid, power, rarityPaying, totalScale } from './balance.js';
 import { MOST_ENERGY } from './to-spec.js';
+import { ENTRY_PLAN_OF_COLOR } from '../battle/entry.js';
 /**
  * Generates the cards offered in the auction.
  *
@@ -45,17 +46,17 @@ function identity(words, effects, afterBattle, costs, rareEffects) {
 /** The six colour identities, as the EE notes describe them. */
 export const IDENTITIES = {
     // Paradox Weaver: marks, rewinds, hidden conditions. Pays in card levels and Soul.
-    purple: identity(['Temporal', 'Paradox', 'Timeline', 'Fractured', 'Rewoven'], { mark: 5200, push: 1000, 'regen-cut': 1000, conceal: 800, heal: 500, teleport: 800, damage: 20000, retarget: 2500, 'drain-energy': 300, 'drain-mass': 200, 'summon-spire': 200, passive: 300, interrupt: 3500, reflect: 800, weaken: 500, slow: 300, turret: 200, generate: 200, transmute: 500, 'harvest-chroma': 400 }, { stats: 3000, money: 1500, tower: 1500, 'lose-life': 800, unit: 500 }, { 'unlock-level': 1000, 'weak-until-level': 1000, soul: 2500, 'lead-time': 800, lost: 600, energy: 1000, cooldown: 1000, life: 0, 'ambient-chroma': 1500, 'chromatic-mass': 1200 }, { 'max-health-cut': 1800, 'heal-cut': 2500, 'field': 900, 'reality-patch': 1300, 'paradox-strike': 2400, 'vulnerability-scan': 2000, 'vulnerability-strike': 1500, 'flaw-strike': 500, 'add-marker': 1200, 'lockdown': 800, 'copy-passives': 400, 'prune-mark': 600, 'max-cut-strike': 500, 'analyze': 400 }),
+    purple: identity(['Temporal', 'Paradox', 'Timeline', 'Fractured', 'Rewoven'], { entry: 700, 'on-entry': 400, mark: 5200, push: 1000, 'regen-cut': 1000, conceal: 800, heal: 500, teleport: 800, damage: 20000, retarget: 2500, 'drain-energy': 300, 'drain-mass': 200, 'summon-spire': 200, passive: 300, interrupt: 3500, reflect: 800, weaken: 500, slow: 300, turret: 200, generate: 200, transmute: 500, 'harvest-chroma': 400 }, { stats: 3000, money: 1500, tower: 1500, 'lose-life': 800, unit: 500 }, { 'unlock-level': 1000, 'weak-until-level': 1000, soul: 2500, 'lead-time': 800, lost: 600, energy: 1000, cooldown: 1000, life: 0, 'ambient-chroma': 1500, 'chromatic-mass': 1200 }, { 'max-health-cut': 1800, 'heal-cut': 2500, 'field': 900, 'reality-patch': 1300, 'paradox-strike': 2400, 'vulnerability-scan': 2000, 'vulnerability-strike': 1500, 'flaw-strike': 500, 'add-marker': 1200, 'lockdown': 800, 'copy-passives': 400, 'prune-mark': 600, 'max-cut-strike': 500, 'analyze': 400 }),
     // Mass Driver: bolts and grenades in tight chains. Pays in Energy, cooldowns and single use.
-    red: identity(['Chaining', 'Crimson', 'Relentless', 'Causal', 'Searing'], { damage: 3200, push: 1000, mark: 800, 'drain-energy': 1000, 'drain-mass': 200, heal: 300, teleport: 200, conceal: 100, 'summon-spire': 100, 'regen-cut': 200, passive: 40, interrupt: 2000, reflect: 900, weaken: 400, slow: 1000, generate: 300, transmute: 500, 'destroy-terrain': 300 }, { unit: 2500, 'lose-life': 1200, tower: 600, money: 500, stats: 500 }, { energy: 1800, cooldown: 1200, mass: 2600, lost: 1500, soul: 200, sacrifice: 300, life: 0, 'ambient-chroma': 400, 'chromatic-mass': 800 }, { 'max-health-cut': 2200, 'heal-cut': 1400, 'add-marker': 2200, 'lockdown': 700, 'speed-damage': 1800, 'construct': 700, 'field': 500, 'max-cut-strike': 500, 'unyielding': 200 }),
+    red: identity(['Chaining', 'Crimson', 'Relentless', 'Causal', 'Searing'], { entry: 700, 'on-entry': 400, damage: 3200, push: 1000, mark: 800, 'drain-energy': 1000, 'drain-mass': 200, heal: 300, teleport: 200, conceal: 100, 'summon-spire': 100, 'regen-cut': 200, passive: 40, interrupt: 2000, reflect: 900, weaken: 400, slow: 1000, generate: 300, transmute: 500, 'destroy-terrain': 300, 'shift-terrain': 350 }, { unit: 2500, 'lose-life': 1200, tower: 600, money: 500, stats: 500 }, { energy: 1800, cooldown: 1200, mass: 2600, lost: 1500, soul: 200, sacrifice: 300, life: 0, 'ambient-chroma': 400, 'chromatic-mass': 800 }, { 'max-health-cut': 2200, 'heal-cut': 1400, 'add-marker': 2200, 'lockdown': 700, 'speed-damage': 1800, 'construct': 700, 'field': 500, 'max-cut-strike': 500, 'unyielding': 200 }),
     // Temporal Architect: spires and healing. Pays in Mass, bench room and time.
-    blue: identity(['Crystal', 'Anchored', 'Forge-Born', 'Foundation', 'Resonant'], { 'summon-spire': 2600, heal: 1700, mark: 500, passive: 800, damage: 2800, push: 300, 'regen-cut': 500, conceal: 200, teleport: 200, 'drain-energy': 200, 'drain-mass': 100, generate: 1500, transmute: 1500, slow: 2600, turret: 3000, reflect: 2000, weaken: 300, interrupt: 1600, 'build-bridge': 1800, 'build-structure': 1800, 'harvest-chroma': 1000 }, { tower: 3000, stats: 2500, money: 800, unit: 300, 'lose-life': 200 }, { mass: 3000, 'bench-slots': 3000, 'lead-time': 2500, energy: 1000, cooldown: 800, soul: 300, 'unlock-level': 1000, life: 0, 'ambient-chroma': 3000, 'chromatic-mass': 3000 }, { 'heal-cut': 1200, 'max-health-cut': 600, 'construct': 3200, 'field': 1200, 'reality-patch': 700, 'vulnerability-scan': 700, 'lockdown': 500, 'tower-shuffle': 400, 'recall-shards': 400, 'analyze': 200 }),
+    blue: identity(['Crystal', 'Anchored', 'Forge-Born', 'Foundation', 'Resonant'], { entry: 700, 'on-entry': 400, 'summon-spire': 2600, heal: 1700, mark: 500, passive: 800, damage: 2800, push: 300, 'regen-cut': 500, conceal: 200, teleport: 200, 'drain-energy': 200, 'drain-mass': 100, generate: 1500, transmute: 1500, slow: 2600, turret: 3000, reflect: 2000, weaken: 300, interrupt: 1600, 'build-bridge': 1800, 'build-structure': 1800, 'harvest-chroma': 1000, 'raise-terrain': 350 }, { tower: 3000, stats: 2500, money: 800, unit: 300, 'lose-life': 200 }, { mass: 3000, 'bench-slots': 3000, 'lead-time': 2500, energy: 1000, cooldown: 800, soul: 300, 'unlock-level': 1000, life: 0, 'ambient-chroma': 3000, 'chromatic-mass': 3000 }, { 'heal-cut': 1200, 'max-health-cut': 600, 'construct': 3200, 'field': 1200, 'reality-patch': 700, 'vulnerability-scan': 700, 'lockdown': 500, 'tower-shuffle': 400, 'recall-shards': 400, 'analyze': 200 }),
     // Void Hunter: strikes from hiding. Pays in Soul and time.
-    green: identity(['Shadow', 'Unseen', "Hunter's", 'Veiled', 'Stalking'], { conceal: 2800, damage: 800, mark: 2000, teleport: 2200, 'drain-energy': 1200, 'drain-mass': 400, passive: 800, push: 300, heal: 800, 'summon-spire': 200, 'regen-cut': 200, weaken: 1500, slow: 1000, interrupt: 800, reflect: 300, turret: 200, generate: 200, transmute: 1000, 'harvest-chroma': 1200, 'destroy-terrain': 3500 }, { unit: 3000, tower: 800, money: 1000, 'lose-life': 1000, stats: 500 }, { 'lead-time': 2500, soul: 0, energy: 1000, cooldown: 1500, lost: 2000, 'unlock-level': 1200, mass: 200, life: 0, 'ambient-chroma': 1200, 'chromatic-mass': 1200 }, { 'heal-cut': 3500, 'max-health-cut': 1500, 'vulnerability-scan': 2200, 'vulnerability-strike': 2200, 'flaw-strike': 800, 'prune-mark': 1400, 'add-marker': 800, 'teleport-random': 800, 'analyze': 500, 'tower-shuffle': 500 }),
+    green: identity(['Shadow', 'Unseen', "Hunter's", 'Veiled', 'Stalking'], { entry: 700, 'on-entry': 400, conceal: 2800, damage: 800, mark: 2000, teleport: 2200, 'drain-energy': 1200, 'drain-mass': 400, passive: 800, push: 300, heal: 800, 'summon-spire': 200, 'regen-cut': 200, weaken: 1500, slow: 1000, interrupt: 800, reflect: 300, turret: 200, generate: 200, transmute: 1000, 'harvest-chroma': 1200, 'destroy-terrain': 3500 }, { unit: 3000, tower: 800, money: 1000, 'lose-life': 1000, stats: 500 }, { 'lead-time': 2500, soul: 0, energy: 1000, cooldown: 1500, lost: 2000, 'unlock-level': 1200, mass: 200, life: 0, 'ambient-chroma': 1200, 'chromatic-mass': 1200 }, { 'heal-cut': 3500, 'max-health-cut': 1500, 'vulnerability-scan': 2200, 'vulnerability-strike': 2200, 'flaw-strike': 800, 'prune-mark': 1400, 'add-marker': 800, 'teleport-random': 800, 'analyze': 500, 'tower-shuffle': 500 }),
     // Spatial Acrobat: movement, and no paradox. Avoids costs that restrict.
-    yellow: identity(['Multipath', 'Drifting', 'Unbound', 'Vector', 'Blinking'], { teleport: 3500, passive: 1200, conceal: 800, heal: 500, push: 500, damage: 14000, 'regen-cut': 200, mark: 300, 'drain-energy': 100, 'drain-mass': 100, 'summon-spire': 100, slow: 500, reflect: 2000, interrupt: 900, weaken: 300, turret: 200, generate: 200, transmute: 500, 'harvest-chroma': 800 }, { money: 3000, tower: 1000, stats: 1000, unit: 500, 'lose-life': 200 }, { energy: 1000, cooldown: 500, 'lead-time': 300, soul: 300, 'bench-slots': 500, lost: 300, mass: 400, life: 0, 'ambient-chroma': 1200, 'chromatic-mass': 1000 }, { 'max-health-cut': 800, 'heal-cut': 900, 'speed-damage': 2800, 'teleport-random': 1400, 'lockdown': 700, 'construct': 500, 'recall-shards': 600, 'tower-shuffle': 300, 'resistance-damage': 300 }),
+    yellow: identity(['Multipath', 'Drifting', 'Unbound', 'Vector', 'Blinking'], { entry: 700, 'on-entry': 400, teleport: 3500, passive: 1200, conceal: 800, heal: 500, push: 500, damage: 14000, 'regen-cut': 200, mark: 300, 'drain-energy': 100, 'drain-mass': 100, 'summon-spire': 100, slow: 500, reflect: 2000, interrupt: 900, weaken: 300, turret: 200, generate: 200, transmute: 500, 'harvest-chroma': 800 }, { money: 3000, tower: 1000, stats: 1000, unit: 500, 'lose-life': 200 }, { energy: 1000, cooldown: 500, 'lead-time': 300, soul: 300, 'bench-slots': 500, lost: 300, mass: 400, life: 0, 'ambient-chroma': 1200, 'chromatic-mass': 1000 }, { 'max-health-cut': 800, 'heal-cut': 900, 'speed-damage': 2800, 'teleport-random': 1400, 'lockdown': 700, 'construct': 500, 'recall-shards': 600, 'tower-shuffle': 300, 'resistance-damage': 300 }),
     // Reality Breaker: ruin of resources. Pays in consumption, and in life.
-    orange: identity(['Entropic', 'Ruinous', 'Chaos', 'Collapsing', 'Decaying'], { 'drain-energy': 3500, 'drain-mass': 9000, 'regen-cut': 5500, damage: 9000, push: 1500, heal: 2500, conceal: 300, mark: 500, teleport: 100, 'summon-spire': 100, passive: 100, weaken: 3500, slow: 1500, interrupt: 800, reflect: 2500, turret: 300, generate: 200, transmute: 800, 'destroy-terrain': 8000, 'anti-chroma-field': 8000, sinkhole: 3000, 'void-ward': 2500 }, { 'lose-life': 3500, tower: 2500, unit: 2000, money: 1500, stats: 1000 }, { sacrifice: 3500, lost: 3500, life: 3000, mass: 3500, energy: 1000, 'weak-until-level': 1500, 'ambient-chroma': 1800, 'chromatic-mass': 2000, soul: 300 }, { 'max-health-cut': 4500, 'heal-cut': 4500, 'field': 3000, 'key-increment': 1800, 'key-halve': 1200, 'construct': 500, 'reality-patch': 500, 'resistance-damage': 1800, 'max-cut-strike': 1000, 'unyielding': 300 }),
+    orange: identity(['Entropic', 'Ruinous', 'Chaos', 'Collapsing', 'Decaying'], { entry: 700, 'on-entry': 400, 'drain-energy': 3500, 'drain-mass': 9000, 'regen-cut': 5500, damage: 9000, push: 1500, heal: 2500, conceal: 300, mark: 500, teleport: 100, 'summon-spire': 100, passive: 100, weaken: 3500, slow: 1500, interrupt: 800, reflect: 2500, turret: 300, generate: 200, transmute: 800, 'destroy-terrain': 8000, 'anti-chroma-field': 8000, sinkhole: 3000, 'void-ward': 2500 }, { 'lose-life': 3500, tower: 2500, unit: 2000, money: 1500, stats: 1000 }, { sacrifice: 3500, lost: 3500, life: 3000, mass: 3500, energy: 1000, 'weak-until-level': 1500, 'ambient-chroma': 1800, 'chromatic-mass': 2000, soul: 300 }, { 'max-health-cut': 4500, 'heal-cut': 4500, 'field': 3000, 'key-increment': 1800, 'key-halve': 1200, 'construct': 500, 'reality-patch': 500, 'resistance-damage': 1800, 'max-cut-strike': 1000, 'unyielding': 300 }),
 };
 const COLORS = ['purple', 'red', 'blue', 'green', 'yellow', 'orange'];
 const MATERIAL_CAP = {
@@ -137,6 +138,8 @@ function drawPayingCost(rng, weights, tier, unpaid) {
         return { kind: 'lost', scope: 'match' };
     return cost;
 }
+/** Effects that need a target within reach when they resolve; a card that resolves on entry cannot carry them. */
+const TARGETED_KINDS = new Set(['damage', 'push', 'mark', 'drain-energy', 'drain-mass', 'regen-cut', 'max-health-cut', 'heal-cut', 'cripple', 'retarget', 'prune-mark', 'speed-damage', 'resistance-damage', 'analyze', 'paradox-strike', 'vulnerability-strike', 'flaw-strike', 'vulnerability-scan', 'max-cut-strike']);
 /** The same costs, weighted by what this colour's cards tend to pay. */
 function biasByIdentity(weights, identity) {
     const biased = {};
@@ -151,6 +154,16 @@ function biasByIdentity(weights, identity) {
  * often wait for the whole card.
  */
 const WHOLE_WAIT_PER_MILLE = [0, 400, 500, 600, 700, 800];
+/** Chance, in per-mille, that a generated card of each tier is made to resolve as its fighter enters. */
+const ON_ENTRY_PER_MILLE = [0, 60, 90, 140, 180, 220];
+/** Effects that stand on their own, with no target to reach: what a card that resolves on entry may carry. */
+const SELF_STANDING = new Set(['heal', 'generate', 'summon-spire', 'conceal', 'transmute', 'passive', 'harvest-chroma', 'reflect', 'void-ward', 'invulnerable']);
+/**
+ * Chance, in per-mille, that a generated card of the colour that makes it
+ * carries its terrain effect: Blue's structure creation, Red's mass movement.
+ * Low, so that ground that catches a fall or drops away is a rarity.
+ */
+const TERRAIN_EFFECT_PER_MILLE = 35;
 /** Base chance, in per-mille, that a generated card of each tier has an effect that acts after the battle. */
 const AFTER_BATTLE_PER_MILLE = [10, 30, 80, 150, 250, 400];
 /** Words for a generated name, by the card's main effect. */
@@ -208,6 +221,9 @@ const NOUNS = {
     retarget: ['Deflection', 'Rebound'],
     sinkhole: ['Pillar', 'Shaft'],
     passive: ['Movement', 'Drift'],
+    'on-entry': ['Arrival', 'Threshold', 'Welcome'],
+    'raise-terrain': ['Foundation', 'Catch', 'Floor'],
+    'shift-terrain': ['Collapse', 'Slip', 'Drop'],
     'lose-life': ['Oath'],
     money: ['Toll'],
     unit: ['Reaver'],
@@ -340,6 +356,40 @@ function drawCard(rng, examples, options) {
         }
     }
     mergeEffects(effects);
+    if (options.exact !== true && !isScaffold && !isNullCost && rng.chance(ON_ENTRY_PER_MILLE[tierIndex] ?? 0) && !effects.some((effect) => effect.kind === 'on-entry')) {
+        // A card built to resolve on entry keeps what stands on its own, and is
+        // given something of its own colour's if nothing does.
+        for (let i = effects.length - 1; i >= 0; i--)
+            if (!SELF_STANDING.has(effects[i]?.kind ?? '') && effects[i]?.kind !== 'entry')
+                effects.splice(i, 1);
+        if (!effects.some((effect) => effect.kind !== 'entry'))
+            effects.push(drawSelfStandingEffect(rng, identity, color, tier));
+        effects.push({ kind: 'on-entry' });
+    }
+    // Blue's structure creation and Red's mass movement are rare, and only
+    // ever on a card of the colour that makes them.
+    if (options.exact !== true && !isScaffold && rng.chance(TERRAIN_EFFECT_PER_MILLE) && !effects.some((effect) => effect.kind === 'raise-terrain' || effect.kind === 'shift-terrain')) {
+        if (color === 'blue')
+            effects.push({ kind: 'raise-terrain', widthUnits: 3 + 2 * rng.intBelow(2), depthUnits: 2 + rng.intBelow(2) });
+        else if (color === 'red')
+            effects.push({ kind: 'shift-terrain', widthUnits: 3 + 2 * rng.intBelow(2), lengthUnits: 5 + 5 * rng.intBelow(2), depthUnits: 3 + rng.intBelow(3) });
+    }
+    // A card marked to resolve on entry does so before anything can come into
+    // reach or into sight, so it cannot carry an effect that needs a target
+    // within reach: the mark is dropped from such a card. A card that keeps the
+    // mark is never placed, so a lead time or a cooldown means nothing on it.
+    if (effects.some((effect) => effect.kind === 'on-entry')) {
+        if (effects.some((effect) => TARGETED_KINDS.has(effect.kind))) {
+            for (let i = effects.length - 1; i >= 0; i--)
+                if (effects[i]?.kind === 'on-entry')
+                    effects.splice(i, 1);
+        }
+        else {
+            for (let i = costs.length - 1; i >= 0; i--)
+                if (costs[i]?.kind === 'lead-time' || costs[i]?.kind === 'cooldown')
+                    costs.splice(i, 1);
+        }
+    }
     if (color === 'green' && options.exact !== true) {
         // Green's strikes bleed: a hit may keep landing on the following ticks.
         const strike = effects.find((effect) => effect.kind === 'damage' && effect.overTicks === undefined && effect.radiusUnits === undefined);
@@ -557,6 +607,19 @@ function jitterEffect(rng, effect) {
     }
 }
 /** A battle effect of a kind this colour favours. */
+/** An effect that needs no target, for a card that resolves before anything can be reached. */
+function drawSelfStandingEffect(rng, identity, color, tier) {
+    for (let tries = 0; tries < 30; tries++) {
+        const effect = drawBattleEffect(rng, identity, color, tier);
+        if (SELF_STANDING.has(effect.kind))
+            return effect;
+        if (effect.kind === 'field' && effect.field.at !== 'target')
+            return effect;
+        if (effect.kind === 'construct' && effect.construct.at !== 'target')
+            return effect;
+    }
+    return { kind: 'heal', amount: 10 + rng.intBelow(10) };
+}
 function drawBattleEffect(rng, identity, color, tier) {
     const tierIndex = RARITIES.indexOf(tier);
     const rareKinds = Object.entries(identity.rareEffects).filter(([, weight]) => (weight ?? 0) > 0);
@@ -669,6 +732,15 @@ function drawBattleEffect(rng, identity, color, tier) {
             return { kind, permille: 100 + 50 * rng.intBelow(4), rangeUnits: rng.pick([20, 30, 40]) };
         case 'heal-cut':
             return { kind, permille: 200 + 100 * rng.intBelow(3), ticks: 4 + rng.intBelow(5), rangeUnits: rng.pick([20, 30, 40]) };
+        case 'entry':
+            // The colour's own entry plan: a large reshaping of the arena before the first tick.
+            return { kind, plan: ENTRY_PLAN_OF_COLOR[color] };
+        case 'on-entry':
+            return { kind };
+        case 'raise-terrain':
+            return { kind, widthUnits: 3 + 2 * rng.intBelow(2), depthUnits: 2 + rng.intBelow(2) };
+        case 'shift-terrain':
+            return { kind, widthUnits: 3 + 2 * rng.intBelow(2), lengthUnits: 5 + 5 * rng.intBelow(2), depthUnits: 3 + rng.intBelow(3) };
         case 'field': {
             const radiusUnits = 5 + 3 * rng.intBelow(4);
             const ticks = 3 + rng.intBelow(4);

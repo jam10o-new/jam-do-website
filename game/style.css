@@ -100,8 +100,6 @@ svg { display: block; flex: 0 0 auto; }
 
 main { position: fixed; inset: 0; z-index: 1; }
 .view { position: absolute; inset: 0; }
-/* The match has its own Tower to play on, so the world behind it steps back. */
-body[data-view="match"] #worldCanvas, body[data-view="match"] #cloudsNear { opacity: 0.35; }
 
 /* --------------------------------------------------------------- frames --- */
 
@@ -503,6 +501,17 @@ body[data-view="battle"] .crt { opacity: 0.7; }
 /* --------------------------------------------------------------- battle --- */
 
 .view-battle { touch-action: none; }
+/* The start screen: a battle between two computer players fills the view, watched, never touched. */
+.view-title { pointer-events: none; }
+#titleStage { position: absolute; inset: 0; }
+#titleStage canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+#titleStage canvas.overlay { z-index: 1; }
+.start-prompt { position: absolute; left: 0; right: 0; bottom: calc(10% + var(--safe-b)); z-index: 5; padding: 10px 16px 26px; text-align: center; pointer-events: none; background: linear-gradient(180deg, rgba(7, 3, 15, 0), rgba(7, 3, 15, 0.72) 62%, rgba(7, 3, 15, 0.88)); }
+.start-keys { display: inline-block; font: 900 clamp(17px, 3.4vw, 34px) / 1.1 var(--display); letter-spacing: 0.14em; color: #ffffff; text-shadow: 2px 0 var(--magenta), -2px 0 var(--cyan); animation: start-pulse 1.8s ease-in-out infinite; }
+.start-sub { margin-top: 8px; font: 600 11px/1 var(--ui); letter-spacing: 0.3em; text-transform: uppercase; color: var(--muted); }
+@keyframes start-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.5; } }
+body[data-view="title"] #menuButton { display: none; }
+.icon-btn[aria-pressed="true"] { color: var(--cyan); background: rgba(43, 227, 255, 0.16); box-shadow: inset 0 0 0 1px rgba(43, 227, 255, 0.5); }
 .shell { position: absolute; inset: 0; cursor: grab; }
 .shell:active { cursor: grabbing; }
 .shell canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; pointer-events: none; }
@@ -589,7 +598,6 @@ body[data-view="battle"] .crt { opacity: 0.7; }
 .timeline-lane .lead { position: absolute; top: 6px; height: 2px; opacity: 0.55; }
 .timeline-lane .lead.prospective { top: 6px; height: 2px; background: #ffffff; opacity: 0.9; outline: 1px dashed rgba(255, 255, 255, 0.8); }
 .timeline-marks .playhead { position: absolute; top: -3px; bottom: -3px; left: 0; width: 2px; margin-left: -1px; background: #ffffff; box-shadow: 0 0 7px #ffffff, 0 0 14px var(--cyan); z-index: 3; }
-#timeline { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: ew-resize; z-index: 4; appearance: none; -webkit-appearance: none; background: transparent; }
 .tl-label { position: absolute; left: 12px; right: 12px; bottom: 3px; display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); white-space: nowrap; pointer-events: none; }
 .tl-label .legend { font-weight: 700; }
 .tl-label .legend.above::before { content: "▲ "; font-size: 8px; }
@@ -631,7 +639,7 @@ body[data-view="battle"] .crt { opacity: 0.7; }
   z-index: 9;
   display: flex;
   align-items: flex-end;
-  justify-content: space-between;
+  justify-content: flex-end;
   pointer-events: none;
 }
 .hud-actions > * { pointer-events: auto; }
@@ -654,6 +662,16 @@ body[data-view="battle"] .crt { opacity: 0.7; }
   overflow: hidden;
   text-overflow: ellipsis;
   pointer-events: none;
+  --cut: 7px;
+}
+.tutorial-banner {
+  top: calc(96px + var(--safe-t));
+  white-space: normal;
+  text-align: center;
+  max-width: min(660px, 92%);
+  line-height: 1.35;
+  padding: 6px 16px;
+  color: #ffeafb;
   --cut: 7px;
 }
 .view-battle .toast { bottom: calc(var(--hand-h) + 160px + var(--safe-b)); z-index: 10; }
@@ -695,6 +713,29 @@ body[data-view="battle"] .crt { opacity: 0.7; }
   overflow-y: hidden;
 }
 .threats-empty { padding: 0 10px; font-size: 11.5px; color: var(--dim); white-space: nowrap; }
+/* A selected card that cannot be played here: the nearest ticks either side at which it can, shown on the timeline and as buttons that play it there. */
+/* Under the fighter plate on the left, clear of the card overlay that opens over the hand. */
+.jump-play { position: absolute; left: 14px; top: calc(112px + var(--safe-t)); z-index: 7; display: flex; flex-direction: column; align-items: flex-start; gap: 6px; padding: 4px 6px; }
+/* Exhaustive quick-play options: every playable card appears automatically, including check answers. */
+.reactive-play { position: absolute; left: 14px; top: calc(112px + var(--safe-t)); z-index: 7; display: flex; flex-direction: column; align-items: flex-start; gap: 6px; padding: 4px 6px; max-width: min(380px, calc(100% - 28px)); max-height: calc(100% - 250px - var(--safe-t) - var(--safe-b)); overflow-y: auto; scrollbar-width: none; }
+.reactive-play::-webkit-scrollbar { display: none; }
+.reactive-title { padding: 2px 5px; font: 700 10.5px/1.2 var(--ui); letter-spacing: 0.1em; text-transform: uppercase; color: var(--cyan); white-space: nowrap; text-shadow: 0 0 8px rgba(43, 227, 255, 0.5); }
+.reactive-play.in-check .reactive-title { color: #ff8ae6; text-shadow: 0 0 8px rgba(255, 138, 230, 0.6); }
+.reactive-loading { padding: 4px 8px; font: 600 11.5px/1.2 var(--ui); letter-spacing: 0.03em; color: var(--muted); }
+.reactive-btn { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+.reactive-btn.is-answer { box-shadow: inset 0 0 0 1px #ff8ae6; }
+.reactive-btn.is-fresh { animation: reactive-flash 0.9s ease-out; }
+@keyframes reactive-flash {
+  0% { background: var(--cyan); color: #0b0616; box-shadow: 0 0 18px var(--cyan); }
+  55% { background: var(--cyan); color: #0b0616; }
+  100% { background: var(--edge); color: var(--text); }
+}
+.jump-btn { min-height: 34px; padding: 0 14px; clip-path: var(--slab); background: var(--edge); color: var(--text); font: 700 12.5px/1 var(--ui); letter-spacing: 0.06em; white-space: nowrap; }
+.jump-btn:active { background: var(--edge-hi); color: #12081f; }
+.jump-note { font-size: 11px; letter-spacing: 0.06em; color: var(--muted); white-space: nowrap; }
+.jump-mark { position: absolute; top: -3px; width: 14px; height: 14px; margin-left: -7px; transform: rotate(45deg); border: 2px solid #ffffff; box-shadow: 0 0 8px var(--cyan), 0 0 2px #000; pointer-events: none; z-index: 3; }
+.jump-mark::after { content: ""; position: absolute; inset: 3px; background: var(--cyan); }
+.jump-mark.later { border-color: var(--cyan); }
 .threat {
   display: inline-flex;
   align-items: center;
@@ -961,7 +1002,15 @@ body[data-view="battle"] .crt { opacity: 0.7; }
 }
 .tray-note { align-self: center; padding: 14px; font-size: 13px; color: var(--muted); }
 
-.match-bar { justify-content: flex-start; gap: 8px; }
+/* The bottom action bar wraps upward on narrow screens: the primary controls
+   stay on the bottom row, with the ever-present ascend controls above them. */
+/* Phones: the bottom bar wraps upward, the primary controls on the bottom row
+   and the always-present ascend controls in a row above them; the bench tray
+   sits above both. */
+.match-bar { justify-content: flex-start; align-items: center; gap: 8px; flex-wrap: wrap-reverse; row-gap: 6px; }
+.tray { bottom: calc(106px + var(--safe-b)); }
+.match-ascend { display: flex; align-items: center; gap: 6px; flex: 1 1 100%; }
+.match-ascend .btn { flex: 1 1 0; justify-content: center; min-height: 32px; padding: 0 6px; font-size: 10px; letter-spacing: 0.04em; white-space: nowrap; }
 .wallet { display: inline-flex; align-items: center; gap: 5px; min-height: 46px; padding: 0 14px 0 10px; font: 700 16px/1 var(--ui); --cut: 8px; }
 .wallet .wi { display: inline-flex; color: var(--warn); }
 .wallet .wi svg { width: 18px; height: 18px; }
@@ -976,7 +1025,7 @@ body[data-view="battle"] .crt { opacity: 0.7; }
 .popover {
   position: absolute;
   right: 10px;
-  bottom: calc(64px + var(--safe-b));
+  bottom: calc(112px + var(--safe-b));
   z-index: 14;
   width: min(300px, calc(100vw - 20px));
   padding: 10px;
@@ -1043,9 +1092,10 @@ body[data-view="battle"] .crt { opacity: 0.7; }
 .logo { text-align: center; }
 .logo-title { font-size: clamp(21px, 5.6vw, 46px); font-weight: 900; line-height: 1.05; letter-spacing: 0.08em; }
 .logo-sub { font-size: clamp(9px, 2vw, 15px); font-weight: 600; letter-spacing: 0.5em; color: var(--muted); margin-top: 4px; text-shadow: 1px 0 var(--magenta), -1px 0 var(--cyan); }
-.mode-tabs { display: flex; justify-content: center; gap: 6px; }
+.mode-tabs { display: flex; justify-content: center; gap: 6px; position: sticky; top: calc(4px + var(--safe-t)); z-index: 9; padding: 4px 0; margin: -4px 0; }
+.mode-tabs::before { content: ""; position: absolute; inset: -6px 30%; z-index: -1; background: linear-gradient(180deg, rgba(7, 3, 15, 0.6), rgba(7, 3, 15, 0.45) 72%, rgba(7, 3, 15, 0)); -webkit-mask-image: linear-gradient(90deg, transparent, #000 7%, #000 93%, transparent); mask-image: linear-gradient(90deg, transparent, #000 7%, #000 93%, transparent); pointer-events: none; }
 .tab {
-  min-width: 118px;
+  min-width: 96px;
   min-height: 42px;
   clip-path: var(--slab);
   color: var(--muted);
@@ -1091,6 +1141,21 @@ body[data-view="battle"] .crt { opacity: 0.7; }
 .orb.on { background: var(--magenta); color: #ffffff; }
 .orb:hover { background: rgba(255, 79, 216, 0.2); }
 .roster { display: grid; grid-template-columns: repeat(2, 1fr); gap: 6px; padding: 6px; min-height: 132px; }
+
+/* The tutorial tab: large cards, one per subject, in the stone of everything else. */
+.tutorial-list { display: grid; gap: 12px; }
+.tut-card { padding: 14px 16px 16px; --cut: 10px; }
+.tut-head { font: 800 15px/1.2 var(--ui); letter-spacing: 0.12em; text-transform: uppercase; }
+.tut-body { margin-top: 6px; font-size: 13px; line-height: 1.5; color: var(--text); }
+.tut-fighter { display: grid; grid-template-columns: 54px minmax(0, 1fr); grid-template-rows: auto auto; gap: 4px 14px; align-items: start; }
+.tut-fighter > canvas { grid-row: 1 / span 2; width: 54px; height: 54px; }
+.tut-who { min-width: 0; }
+.tut-title { margin-top: 2px; font-size: 11px; color: var(--muted); letter-spacing: 0.06em; }
+.tut-side { grid-column: 2; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-top: 8px; }
+.tut-status { font-size: 11px; color: var(--warn); letter-spacing: 0.04em; }
+.tut-fighter.is-cleared .tut-status { color: var(--good); }
+.tut-go { min-height: 38px; padding: 0 18px; }
+.tut-go:disabled { opacity: 0.55; }
 .fighter {
   position: relative;
   isolation: isolate;
@@ -1109,6 +1174,10 @@ body[data-view="battle"] .crt { opacity: 0.7; }
 }
 .fighter::before { content: ""; position: absolute; inset: 1px; z-index: -1; clip-path: inherit; background: rgba(255, 138, 230, 0.07); transition: background-color 0.12s ease; }
 .fighter:hover { background: var(--edge); }
+.tut-lesson { margin: 6px 0 0; font-size: 11.5px; line-height: 1.4; letter-spacing: 0.02em; color: #ffd9f5; }
+/* A named fighter locked behind a tutorial: dimmed, with a lock where its colour bars are. */
+.fighter.is-locked { opacity: 0.6; }
+.fighter.is-locked .fighter-id::after { content: 'locked'; margin-left: auto; font: 700 9px/1 var(--ui); letter-spacing: 0.12em; text-transform: uppercase; color: var(--warn); }
 .fighter.on { background: var(--edge-hi); }
 .fighter.on::before { background: rgba(255, 79, 216, 0.26); }
 .fighter canvas { grid-row: 1 / span 2; width: 34px; height: 34px; }
@@ -1196,14 +1265,23 @@ body[data-view="battle"] .crt { opacity: 0.7; }
   .tray-cards::before { margin-right: 0; }
   .tray-handle { position: absolute; right: 14px; top: -38px; }
   .match-bar { left: 14px; right: 14px; }
+  .tray { bottom: calc(66px + var(--safe-b)); }
+  .match-ascend { flex: 0 0 auto; gap: 8px; }
+  .match-ascend .btn { flex: 0 0 auto; min-height: 34px; padding: 0 12px; font-size: 10.5px; }
+  .popover { bottom: calc(64px + var(--safe-b)); }
   #summonButton { right: 14px; }
   .popover { right: 14px; }
   .lot { --lot-w: 156px; }
-  .view-menu { padding-left: 84px; padding-right: 14px; max-width: 1040px; margin: 0 auto; justify-content: center; }
+  /* Content is centred when it fits and starts at the top when it does not:
+     plain centring would push the first cards and the tabs off the top of a scrolled view. */
+  .view-menu { padding-left: 84px; padding-right: 14px; max-width: 1040px; margin: 0 auto; justify-content: flex-start; }
+  .view-menu::before, .view-menu::after { content: ""; flex: 1 0 0; }
   .logo { position: absolute; top: calc(22px + var(--safe-t)); left: 84px; right: 14px; }
   .view-menu { padding-top: calc(150px + var(--safe-t)); }
   .logo-title { font-size: 48px; }
   .roster { grid-template-columns: repeat(4, 1fr); --cut: 10px; }
+  .tutorial-list { grid-template-columns: repeat(2, 1fr); }
+  .tutorial-list .tut-basics, .tutorial-list .tut-wheel { grid-column: 1 / -1; }
   .identity-row { grid-template-columns: repeat(7, 1fr); gap: 8px; }
   .pick, .mode-tabs, .identity-row, .roster, .start-btn { max-width: 860px; margin-left: auto; margin-right: auto; width: 100%; }
   .start-btn { max-width: 420px; }
@@ -1231,12 +1309,14 @@ body[data-view="battle"] .crt { opacity: 0.7; }
   .ticker { display: none; }
   /* Short screens: the incoming strip keeps clear of the fighters' plates. */
   .threats { bottom: calc(var(--hand-h) + 114px + var(--safe-b)); min-height: 22px; }
+  .jump-play, .reactive-play { left: 10px; top: calc(150px + var(--safe-t)); }
+  .jump-note { display: none; }
   .threat { min-height: 22px; font-size: 11px; padding: 2px 7px; }
   .threats-empty { display: none; }
   .view-battle .toast { bottom: calc(var(--hand-h) + 158px); }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .glitch, .glitch::before, .glitch::after, .ucard.r4::after, .ucard.r5::after, .ucard.r5 { animation: none; }
+  .glitch, .glitch::before, .glitch::after, .start-keys, .reactive-btn.is-fresh, .ucard.r4::after, .ucard.r5::after, .ucard.r5 { animation: none; }
   .btn, .icon-btn, .ucard { transition: none; }
 }

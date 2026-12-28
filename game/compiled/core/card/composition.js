@@ -7,6 +7,9 @@ export function isPassive(effect) {
 export function isEntry(effect) {
     return effect.kind === 'entry';
 }
+export function isOnEntry(effect) {
+    return effect.kind === 'on-entry';
+}
 /** The costs paid in the battle, as one number of each resource. */
 export function battleCosts(costs) {
     let energy = 0;

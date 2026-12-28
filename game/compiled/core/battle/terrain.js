@@ -112,6 +112,38 @@ export class Terrain {
         terrain.highestSolidY = top - 1;
         return terrain;
     }
+    /**
+     * A terrain made of solid columns, each from a bottom layer to a top layer,
+     * or empty where the top is -1. The columns go straight into the shared
+     * base grid, so clones of the terrain share them. This is how an arena
+     * tile is built: a broken slab with an uneven top and underside.
+     */
+    static fromColumns(tops, bottoms, material = 'rock', height = TERRAIN_HEIGHT) {
+        const terrain = new Terrain({ height });
+        const spec = MATERIALS[material];
+        let highest = -1;
+        for (let z = 0; z < terrain.depth; z++) {
+            for (let x = 0; x < terrain.width; x++) {
+                const column = z * terrain.width + x;
+                const top = tops[column] ?? -1;
+                if (top < 0)
+                    continue;
+                const bottom = Math.max(0, Math.min(top, bottoms[column] ?? top));
+                for (let y = bottom; y <= Math.min(top, height - 1); y++) {
+                    const index = terrain.index(x, y, z);
+                    terrain.#baseSolid[index] = 1;
+                    terrain.#baseMaterial[index] = MATERIAL_INDEX[material];
+                    terrain.#baseMass[index] = spec.mass;
+                    terrain.#baseChroma[index] = spec.chroma;
+                    terrain.#baseColor[index] = spec.color === null ? 255 : COLOR_INDEX[spec.color];
+                }
+                if (top > highest)
+                    highest = top;
+            }
+        }
+        terrain.highestSolidY = highest;
+        return terrain;
+    }
     clone() {
         const terrain = new Terrain({
             width: this.width,

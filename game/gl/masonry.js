@@ -103,6 +103,9 @@ export class Mason {
     this.tone = 1;
     // Where the light comes from. A view with a visible sun sets this to the sun's direction.
     this.light = LIGHT;
+    // When set, every point is moved through this before it is drawn: a shear
+    // that tilts a tier's columns and drum to follow the Tower's lean.
+    this.warp = null;
   }
 
   get count() {
@@ -114,6 +117,11 @@ export class Mason {
   }
 
   tri(a, p, q, col, glow = 0, record = true) {
+    if (this.warp) {
+      a = this.warp(a);
+      p = this.warp(p);
+      q = this.warp(q);
+    }
     const toned = this.tone === 1 ? col : scaleCol(col, this.tone);
     this.b.tri(a, p, q, toned, glow);
     if (record) this.triangles.push({ a, b: p, c: q, col: toned });
@@ -279,7 +287,7 @@ export class Mason {
         const p01 = place(Math.cos(a0) * r, y1 - rag0, Math.sin(a0) * r);
         this.face([p00, p10, p11, p01], col, 0, record);
         // The fluting: a groove down the middle of each segment, a little inside the stone.
-        if (i % Math.max(1, Math.floor(segments / flutes)) === 0) {
+        if (flutes > 0 && i % Math.max(1, Math.floor(segments / flutes)) === 0) {
           const am = a0 + (a1 - a0) * 0.5;
           const half = (a1 - a0) * 0.16;
           const inset = r * 0.965;
@@ -330,28 +338,29 @@ export class Mason {
     const capitalHeight = capital === 'none' ? 0 : r * 1.1;
     const shaftHeight = Math.max(r, height * (1 - broken) - baseHeight - capitalHeight);
     this.box({ x, y, z, hx: r * 1.5, hy: baseHeight / 2, hz: r * 1.5, col: scaleCol(col, 0.92), record });
-    this.lathe({ x, z, col: scaleCol(col, 1.05), record, cap: false }, [
+    this.lathe({ x, z, col: scaleCol(col, 1.05), record, cap: false, segments: o.coarse ? 8 : 20 }, [
       [r * 1.35, y + baseHeight],
       [r * 1.35, y + baseHeight + r * 0.12],
       [r * 1.12, y + baseHeight + r * 0.34],
       [r * 1.04, y + baseHeight + r * 0.5],
     ]);
     const shaftY = y + baseHeight + r * 0.5;
-    this.shaft({ x, y: shaftY, z, r: r * 0.96, length: shaftHeight, axis: 'y', col, brokenTop: broken > 0 ? 0.35 : 0, flutes: o.flutes ?? 12, record, drums: o.drums });
+    this.shaft({ x, y: shaftY, z, r: r * 0.96, length: shaftHeight, axis: 'y', col, brokenTop: broken > 0 ? 0.35 : 0, flutes: o.flutes ?? 12, record, drums: o.drums, segments: o.coarse ? 8 : 18 });
     if (capital === 'none') return shaftY + shaftHeight;
     const top = shaftY + shaftHeight;
+    const ringSegments = o.coarse ? 8 : 20;
     if (capital === 'ionic') {
       // Two scrolls under the abacus, lying along x.
       for (const side of [-1, 1]) {
         this.shaft({ x: x + side * r * 1.25, y: top - r * 0.1, z, r: r * 0.55, length: r * 0.9, axis: 'z', col: scaleCol(col, 1.08), segments: 10, flutes: 0, record, drums: 1 });
       }
-      this.lathe({ x, z, col: scaleCol(col, 1.02), record }, [
+      this.lathe({ x, z, col: scaleCol(col, 1.02), record, segments: ringSegments }, [
         [r * 1.0, top],
         [r * 1.3, top + r * 0.5],
         [r * 1.3, top + r * 0.6],
       ]);
     } else {
-      this.lathe({ x, z, col: scaleCol(col, 1.04), record }, [
+      this.lathe({ x, z, col: scaleCol(col, 1.04), record, segments: ringSegments }, [
         [r * 0.98, top],
         [r * 1.05, top + r * 0.15],
         [r * 1.32, top + r * 0.55],
@@ -478,8 +487,11 @@ export class Mason {
 export function buildTower(m, o) {
   const levels = Math.max(1, o.levels);
   const H = o.tierHeight;
-  const segments = o.coarse ? 10 : 20;
-  const columns = o.coarse ? 7 : 12;
+  // Columns, ledges and inlays are sized for a tier about one unit tall; a
+  // Tower built to another scale grows them with its tiers.
+  const detail = o.detail ?? 1;
+  const segments = o.coarse ? 6 : 20;
+  const columns = o.coarse ? 4 : 12;
   const decayedFrom = Math.max(2, levels - 2);
   const tiers = [];
   for (let level = 0; level < levels; level++) {
@@ -493,39 +505,55 @@ export function buildTower(m, o) {
     const decayed = level >= decayedFrom;
     tiers.push({ y: y0, y1, x: c0[0], z: c0[1], radius: r0, rim: r1 });
 
+    // Each tier leans: its top sits further over than its bottom, by the
+    // shift from c0 to c1. The drum and the columns follow that lean, so a
+    // column rises from the floor it stands on to the floor it carries.
+    const span = Math.max(1e-6, y1 - y0);
+    m.warp = ([x, y, z]) => {
+      const k = Math.min(1, Math.max(0, (y - y0) / span));
+      return [x + (c1[0] - c0[0]) * k, y, z + (c1[1] - c0[1]) * k];
+    };
     // The core drum, fluted, with broken top sections up high.
     if (!(top && o.ruined === true)) {
-      m.shaft({ x: c0[0], y: y0, z: c0[1], r: r0 * 0.76, length: H * (top ? 0.55 : 1), axis: 'y', col: STONE.drum, segments, flutes: Math.floor(segments / 2), drums: 1, brokenTop: decayed ? 0.3 : top ? 0.6 : 0 });
+      m.shaft({ x: c0[0], y: y0, z: c0[1], r: r0 * 0.76, length: H * (top ? 0.55 : 1), axis: 'y', col: STONE.drum, segments, flutes: o.coarse ? 0 : Math.floor(segments / 2), drums: 1, brokenTop: decayed ? 0.3 : top ? 0.6 : 0 });
     }
 
-    // The colonnade.
+    // The colonnade. Columns keep their proportion to the tier, and stand far
+    // enough in that the slab above them covers them.
     for (let i = 0; i < columns; i++) {
       const angle = (i / columns) * TAU + level * 0.13;
       const roll = hash(level, i, 7);
       const missingChance = top ? 0.36 : decayed ? 0.18 : 0.03;
       if (roll < missingChance) continue;
       const broken = level >= 1 && roll < missingChance + 0.25;
-      const radius = r0 * 0.93;
+      const columnR = r0 * 0.062 * (level === 0 ? 1.15 : 1);
+      // Stand far enough in that the slab above, whose rim is narrower up
+      // high, still covers the column's capital.
+      const covered = r1 * 1.065 - columnR * 1.7;
+      const radius = Math.min(r0 * 0.9, covered);
       const x = c0[0] + Math.cos(angle) * radius;
       const z = c0[1] + Math.sin(angle) * radius;
       m.column({
         x,
-        y: y0 + 0.15,
+        y: y0 + 0.15 * detail,
         z,
-        r: level === 0 ? 0.082 : 0.07,
-        height: H - 0.23,
+        r: columnR,
+        height: H - 0.23 * detail,
         capital: broken ? 'none' : (i + level) % 2 === 0 ? 'doric' : 'ionic',
         broken: broken ? 0.45 : 0,
         col: STONE.marble,
-        flutes: 9,
+        flutes: o.coarse ? 0 : 9,
         record: o.record ?? true,
       });
     }
+    m.warp = null;
 
     // The floor slab on top of the tier: a ring with seams, and a neon inlay
     // along its rim. Crumbled gaps up high.
     const ledgeR = r1 * 1.065;
     const ledgeSegments = o.coarse ? 10 : 18;
+    // How wide the lit inlay along each rim is. A Tower seen from far off needs a wider one to read.
+    const rimWidth = o.rimWidth ?? 0.05 * detail;
     for (let i = 0; i < ledgeSegments; i++) {
       if (top && hash(level, i, 5) < 0.24) continue;
       const a0 = (i / ledgeSegments) * TAU;
@@ -533,14 +561,14 @@ export function buildTower(m, o) {
       const inner = r1 * 0.72;
       const p = (a, r, y) => [c1[0] + Math.cos(a) * r, y, c1[1] + Math.sin(a) * r];
       // The outer face of the slab.
-      m.face([p(a0, ledgeR, y1 - 0.15), p(a1, ledgeR, y1 - 0.15), p(a1, ledgeR, y1), p(a0, ledgeR, y1)], STONE.marble, 0, o.record ?? true);
+      m.face([p(a0, ledgeR, y1 - 0.15 * detail), p(a1, ledgeR, y1 - 0.15 * detail), p(a1, ledgeR, y1), p(a0, ledgeR, y1)], STONE.marble, 0, o.record ?? true);
       // Its top.
       m.face([p(a0, inner, y1), p(a0, ledgeR, y1), p(a1, ledgeR, y1), p(a1, inner, y1)], STONE.pale, 0, o.record ?? true);
       // The neon line inlaid along the rim.
       const rimCol = top ? STONE.rimTop : STONE.rim;
-      m.quad(p(a0, ledgeR - 0.055, y1 + 0.006), p(a1, ledgeR - 0.055, y1 + 0.006), p(a1, ledgeR - 0.004, y1 + 0.006), p(a0, ledgeR - 0.004, y1 + 0.006), rimCol, 1, false);
+      m.quad(p(a0, ledgeR - rimWidth * 1.1, y1 + 0.006 * detail), p(a1, ledgeR - rimWidth * 1.1, y1 + 0.006 * detail), p(a1, ledgeR - 0.004 * detail, y1 + 0.006 * detail), p(a0, ledgeR - 0.004 * detail, y1 + 0.006 * detail), rimCol, 1, o.record ?? true);
       // A seam across the slab every few segments.
-      if (i % 3 === 0) m.quad(p(a0, inner, y1 + 0.004), p(a0, inner + 0.012, y1 + 0.004), p(a0, ledgeR - 0.06, y1 + 0.004), p(a0 - 0.012 / Math.max(0.2, inner), ledgeR - 0.06, y1 + 0.004), STONE.seam, 0, o.record ?? true);
+      if (i % 3 === 0) m.quad(p(a0, inner, y1 + 0.004 * detail), p(a0, inner + 0.012 * detail, y1 + 0.004 * detail), p(a0, ledgeR - 0.06 * detail, y1 + 0.004 * detail), p(a0 - (0.012 * detail) / Math.max(0.2 * detail, inner), ledgeR - 0.06 * detail, y1 + 0.004 * detail), STONE.seam, 0, o.record ?? true);
     }
   }
   return tiers;
@@ -571,7 +599,7 @@ export function buildPlaza(m, o) {
     }
   }
   // Fallen drums and broken slabs around the base.
-  const count = o.coarse ? 6 : 11;
+  const count = o.coarse ? 3 : 11;
   const base = 0.08 * k;
   for (let i = 0; i < count; i++) {
     const angle = hash(i, 21, 2) * TAU;
@@ -585,5 +613,5 @@ export function buildPlaza(m, o) {
       m.shaft({ x: px - r * 1.4, y: base + r, z: pz, r, length: r * 2.8, axis: hash(i, 25, 2) < 0.5 ? 'x' : 'z', col: STONE.marble, segments: o.coarse ? 8 : 12, flutes: 6, brokenTop: 0.2, brokenBottom: 0.2, record: o.record ?? true });
     }
   }
-  m.rubble({ x, z, y: base, inner: radius * 0.98, outer: radius * 1.4, count: o.coarse ? 6 : 16, seed: 4, min: 0.05 * k, max: 0.14 * k, record: o.record ?? true });
+  m.rubble({ x, z, y: base, inner: radius * 0.98, outer: radius * 1.4, count: o.coarse ? 3 : 16, seed: 4, min: 0.05 * k, max: 0.14 * k, record: o.record ?? true });
 }

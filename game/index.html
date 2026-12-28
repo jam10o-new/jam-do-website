@@ -7,7 +7,7 @@
     <title>Collapsing World · Escaping Eternities</title>
     <link rel="stylesheet" href="./style.css?v=7" />
   </head>
-  <body data-view="menu">
+  <body data-view="title">
     <canvas id="sky" aria-hidden="true"></canvas>
     <canvas id="worldCanvas" aria-hidden="true"></canvas>
     <canvas id="cloudsNear" aria-hidden="true"></canvas>
@@ -24,8 +24,20 @@
     </nav>
 
     <main id="app">
+      <!-- Start: two computer players fight until a key is pressed or the screen is tapped. -->
+      <section id="title" class="view view-title" aria-label="Start">
+        <div id="titleStage" class="stage" aria-hidden="true">
+          <canvas id="titleBoard" class="gl"></canvas>
+          <canvas id="titleOverlay" class="overlay"></canvas>
+        </div>
+        <div class="start-prompt">
+          <p class="start-keys glitch" data-text="PRESS ANY KEY TO START">PRESS ANY KEY TO START</p>
+          <p class="start-sub">or tap anywhere to enter</p>
+        </div>
+      </section>
+
       <!-- Fighter select -->
-      <section id="menu" class="view view-menu" aria-label="Choose your fighter">
+      <section id="menu" class="view view-menu hidden" aria-label="Choose your fighter">
         <header class="logo">
           <h1 class="logo-title glitch" data-text="COLLAPSING WORLD">COLLAPSING WORLD</h1>
           <p class="logo-sub glitch" data-text="ESCAPING ETERNITIES">ESCAPING ETERNITIES</p>
@@ -33,6 +45,7 @@
         <div class="mode-tabs" role="tablist" aria-label="Game mode">
           <button id="modeDuel" class="tab on" type="button" role="tab" aria-selected="true">Duel</button>
           <button id="modeMatch" class="tab" type="button" role="tab" aria-selected="false">Tower</button>
+          <button id="modeTutorial" class="tab" type="button" role="tab" aria-selected="false">Tutorial</button>
         </div>
         <div class="pick">
           <button id="slotYou" class="slot on" type="button" aria-label="Your fighter"></button>
@@ -46,6 +59,7 @@
         </div>
         <div id="identityRow" class="identity-row" aria-label="Colour identities"></div>
         <div id="roster" class="roster frame" aria-label="Named fighters"></div>
+        <div id="tutorialList" class="tutorial-list hidden" aria-label="Tutorials"></div>
         <button id="start" class="btn primary start-btn" type="button">Begin duel</button>
         <p id="menuStatus" class="toast" role="status"></p>
       </section>
@@ -70,10 +84,15 @@
           <div id="fighter1" class="fplate frame"></div>
         </div>
         <div id="threats" class="threats" aria-label="Cards still due on the timeline"></div>
+        <div id="jumpPlay" class="jump-play hidden" aria-label="Play the selected card at a nearby tick">
+          <button id="jumpEarlier" class="jump-btn" type="button"></button>
+          <span class="jump-note">or play at a nearby tick</span>
+          <button id="jumpLater" class="jump-btn" type="button"></button>
+        </div>
+        <div id="reactivePlay" class="reactive-play hidden" aria-label="Quick-play options"></div>
         <div id="timelineWrap" class="timeline frame">
           <canvas id="timelineCanvas" aria-hidden="true"></canvas>
           <div id="timelineMarks" class="timeline-marks"></div>
-          <input id="timeline" type="range" min="0" max="300" value="0" aria-label="Timeline" />
           <div class="tl-label">
             <span id="legendAbove" class="legend above"></span>
             <span class="tl-place">place at <b id="placeTick">0</b></span>
@@ -83,13 +102,14 @@
         <div id="opening" class="opening hidden" aria-hidden="true"><i></i></div>
         <div id="hand" class="hand" aria-label="Your cards"></div>
         <div class="hud-actions">
-          <button id="playToggle" class="icon-btn big" type="button" aria-label="Pause"></button>
           <div class="hud-group">
             <button id="resetBattleView" class="icon-btn" type="button" aria-label="Reset view" title="Reset view" data-icon="reset"></button>
+            <button id="autoCamera" class="icon-btn hidden" type="button" aria-label="Replay camera: follow the fight" aria-pressed="false" title="Replay camera: follow the fight and lean toward each effect as the timeline plays" data-icon="target"></button>
             <button id="handover" class="icon-btn" type="button" aria-label="Let the bot finish this battle" title="Let the bot play out the rest of the battle" data-icon="auto"></button>
           </div>
         </div>
         <div id="battleMatchBanner" class="banner hidden"></div>
+        <div id="battleTutorialBanner" class="banner tutorial-banner hidden"></div>
         <p id="status" class="toast" role="status"></p>
         <button id="battleCompleteToggle" class="btn small hidden" type="button">Battle result</button>
         <div id="battleComplete" class="cover hidden">
@@ -108,7 +128,6 @@
       <!-- The Tower -->
       <section id="match" class="view view-match hidden" aria-label="The Tower">
         <div id="matchStage" class="stage">
-          <canvas id="towerCanvas" class="gl"></canvas>
           <canvas id="towerOverlay" class="overlay"></canvas>
           <div id="matchLots" class="orbit" aria-label="Auction lots around the Tower"></div>
           <div id="matchOrbitEmpty" class="orbit-empty hidden">No lots are open. Summon an unseen card to offer one.</div>
@@ -135,10 +154,13 @@
             <button id="summonButton" class="btn small" type="button" title="Pay the amount shown to summon a card nobody has seen">Summon</button>
           </div>
           <button id="matchMore" class="icon-btn" type="button" aria-label="More actions" data-icon="plus"></button>
+          <!-- Core actions, always on screen: what a Tower level costs, and the climb itself. -->
+          <div class="match-ascend" aria-label="Ascension">
+            <button id="matchBuyAscension" class="btn small" type="button">Buy ascension points</button>
+            <button id="matchAscend" class="btn small" type="button">Ascend the Tower</button>
+          </div>
         </div>
         <div id="matchMorePanel" class="popover frame hidden">
-          <button id="matchBuyAscension" class="btn" type="button">Buy ascension points</button>
-          <button id="matchAscend" class="btn" type="button">Ascend the Tower</button>
           <button id="matchTargets" class="btn" type="button"><span data-icon="target"></span>Attack priority</button>
           <button id="matchLog" class="btn" type="button"><span data-icon="list"></span>Event log</button>
           <label class="toggle" title="A bot plays your attack duels">
@@ -183,9 +205,9 @@
         <h2 class="modal-title">How to play</h2>
         <div class="help">
           <h3>Battle</h3>
-          <p>The only thing you do is place a card on a tick of the timeline. Tap a card to read it. Swipe it up, or double-tap it, to play it at the tick under the playhead.</p>
-          <p>Time runs on its own. Pause, then drag the timeline or turn the view to visit the past or the future: a card may be placed on any tick that has not been locked. After every placement the whole battle is rebuilt.</p>
-          <p>Win by checkmate, or by having more health left when the timeline runs out. If you are in check, answer it with a card.</p>
+          <p>The only thing you do is place a card on a tick of the timeline. Tap a card to read it and pause the view; tap it again to return to live play. Every playable option pops up on the left — including every saving card when you are in check.</p>
+          <p>Swipe a card up, double-tap it, or tap a quick-play option to play it. Selecting a card also shows the nearest ticks either side where it can be played: tap one to jump there and play. Time runs on its own; after every placement the whole battle is rebuilt.</p>
+          <p>Win by checkmate, or by having more health left when the timeline runs out. If you are in check, play one of the saving options on the left to answer it.</p>
           <h3>The Tower</h3>
           <p>Cards orbit the Tower. Tap one to read it, then bid with one tap. The highest bid when the lot closes wins the card; the money goes to the auctioneer, and an auctioneer's own bids are paid to the Tower.</p>
           <p>Whoever wins the round's combat becomes the auctioneer and is the only one who can ascend, once enough has been paid to the Tower. Anyone may buy ascension points with money.</p>
@@ -197,6 +219,6 @@
 
     <canvas id="fxCanvas" aria-hidden="true"></canvas>
     <div id="infoTip" class="tip hidden" role="tooltip"></div>
-    <script type="module" src="./app.js?v=7"></script>
+    <script type="module" src="./app.js?v=9"></script>
   </body>
 </html>

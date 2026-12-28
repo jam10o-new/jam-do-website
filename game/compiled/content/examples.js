@@ -39,11 +39,13 @@ export const ENTRY_EXAMPLES = Object.keys(ENTRY_PLANS).map((plan) => {
         id: `entry-${plan}`,
         name: spec.name,
         color: spec.color,
-        rarity: 'advanced',
+        rarity: 'mastery',
         approximate: false,
         costs: [{ kind: 'soul', amount: 1 }],
         effects: [{ kind: 'entry', plan }],
         repeats: null,
+        // It resolves as its fighter enters: it is never placed.
+        onEntry: true,
         special: true,
     };
 });

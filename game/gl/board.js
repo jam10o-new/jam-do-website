@@ -44,7 +44,8 @@ export class BoardView {
     this.width = 0;
     this.height = 0;
     this.dpr = 1;
-    this.defaultCamera = { yaw: 0.62, pitch: 0.82, zoom: 1, panX: 0, panZ: 0 };
+    // The arena is a broken tile about sixty units across, so the view starts closer than for a full floor.
+    this.defaultCamera = { yaw: 0.62, pitch: 0.82, zoom: 1.15, panX: 0, panZ: 0 };
     this.camera = { ...this.defaultCamera };
     /** Called after an orbit drag with the change in yaw, in radians. */
     this.onOrbit = null;
@@ -57,6 +58,14 @@ export class BoardView {
     this.viewProj = null;
     this.eye = [0, 0, 0];
     this.time = 0;
+    /**
+     * When set, the arena mesh is handed to this function instead of drawn on
+     * the board's own WebGL canvas: the world scene draws it with the Tower in
+     * one depth pass. The function returns true when that scene drew it.
+     */
+    this.onMesh = null;
+    /** True once the world scene has taken the arena mesh for the current terrain. */
+    this.meshExternal = false;
     /** Short-lived marks drawn on the board itself: sight lines, push streaks, portals, reticles. */
     this.marks = [];
     this.stage = new GLStage(glCanvas);
@@ -340,8 +349,18 @@ export class BoardView {
     all.set(dressed.vertices, stone.length);
     this.vertexData = all;
     this.vertexCount = this.vertexData.length / STRIDE;
-    this.stage.upload(this.vertexData);
+    // The world scene takes the arena when it can draw it with the Tower;
+    // otherwise the board draws it itself, with WebGL or its 2D fallback.
+    this.meshExternal = false;
+    if (typeof this.onMesh === 'function') this.meshExternal = this.onMesh(this.vertexData) === true;
+    if (!this.meshExternal && this.stage.available) this.stage.upload(this.vertexData);
     this.meshDirty = false;
+  }
+
+  /** Build the arena mesh now if the terrain has changed, without drawing anything. */
+  syncMesh() {
+    if (!this.terrain || !this.tops) return;
+    if (this.meshDirty || !this.vertexData) this.buildMesh();
   }
 
   /** Coarse projected terrain for browsers without WebGL. */
@@ -1084,8 +1103,9 @@ export class BoardView {
     this.time = fxState.time ?? this.time;
     const matrix = this.computeViewProj();
     this.viewProj = matrix;
-    if (this.stage.available) {
-      if (this.meshDirty) this.buildMesh();
+    if (this.meshDirty) this.buildMesh();
+    // Draw the arena here only when the world scene did not take it.
+    if (!this.meshExternal && this.stage.available) {
       if (this.stage.begin(matrix, this.eye, FOG)) {
         this.stage.draw(this.vertexCount);
         this.stage.end(fxState);
@@ -1094,7 +1114,7 @@ export class BoardView {
     const ctx = this.overlay.getContext('2d');
     ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
     ctx.clearRect(0, 0, this.width, this.height);
-    if (!this.stage.available) this.drawFallbackTerrain(ctx, matrix);
+    if (!this.meshExternal && !this.stage.available) this.drawFallbackTerrain(ctx, matrix);
     const scene = this.scene;
     if (!scene || !scene.frame) return;
     const { colors, names, frame, nextFrame, alpha, playerSide, range } = scene;
@@ -1226,9 +1246,10 @@ const DRESS_BUILDERS = {
     // The plinth the column stood on, toppled to the far side.
     m.box({ x: -16, y: -6, z: 46, hx: 10, hy: 5, hz: 18, col: STONE.dark, top: STONE.marble, yaw: 0.12 });
     m.box({ x: -16, y: 4, z: 46, hx: 8.5, hy: 1.2, hz: 16, col: STONE.marble, yaw: 0.12 });
-    // Fragments of the floor it fell through.
-    m.slab({ x: -34, y: 6, z: -18, hx: 26, hz: 20, thickness: 2, col: STONE.dark, top: STONE.rubble, seams: 6, yaw: 0.4, pitch: 0.18, chip: 0.5 });
-    m.slab({ x: 86, y: -2, z: -34, hx: 30, hz: 16, thickness: 2, col: STONE.dark, top: STONE.rubble, seams: 7, roll: -0.12, chip: 0.3 });
+    // Fragments of the floor it fell through. They lie low, under the arena's
+  // floor level, so they stay below its far edge and leave the sky to the Tower.
+    m.slab({ x: -34, y: -9, z: -18, hx: 26, hz: 20, thickness: 2, col: STONE.dark, top: STONE.rubble, seams: 6, yaw: 0.4, pitch: 0.18, chip: 0.5 });
+    m.slab({ x: 86, y: -12, z: -34, hx: 30, hz: 16, thickness: 2, col: STONE.dark, top: STONE.rubble, seams: 7, roll: -0.12, chip: 0.3 });
     m.column({ x: 108, y: -10, z: -18, r: 2.2, height: 14, col: STONE.marble, broken: 0.55 });
     m.rubble({ x: 20, y: -2, z: -14, inner: 0, outer: 26, count: 10, seed: 5, min: 0.3, max: 1.1 });
   },
@@ -1248,7 +1269,7 @@ const DRESS_BUILDERS = {
     m.box({ x: 50, y: -86, z: 50, hx: 66, hy: 6, hz: 66, col: STONE.dark, top: STONE.marble });
     m.box({ x: 50, y: -74, z: 50, hx: 62, hy: 2, hz: 62, col: STONE.marble });
     // A fold of the toga has broken away and lies nearby.
-    m.slab({ x: -28, y: 4, z: -16, hx: 22, hz: 14, thickness: 2.4, col: STONE.dark, top: STONE.pale, pitch: 0.2, yaw: 0.5, chip: 0.6 });
+    m.slab({ x: -28, y: -7, z: -16, hx: 22, hz: 14, thickness: 2.4, col: STONE.dark, top: STONE.pale, pitch: 0.2, yaw: 0.5, chip: 0.6 });
   },
   /** The capital under the slab, and the shaft going down out of sight. */
   'pillar-top'(m) {
@@ -1263,7 +1284,7 @@ const DRESS_BUILDERS = {
     for (const z of [-6, 106]) m.shaft({ x: -4, y: -19, z, r: 7, length: 108, axis: 'x', col: STONE.pale, segments: 10, flutes: 0, drums: 1 });
     m.shaft({ x: 50, y: -104, z: 50, r: 40, length: 84, axis: 'y', col: STONE.marble, segments: 22, flutes: 14, drums: 4 });
     // Fragments of other pillars' tops drifting nearby.
-    m.slab({ x: -30, y: 2, z: -20, hx: 24, hz: 22, thickness: 3, col: STONE.dark, top: STONE.marble, seams: 8, yaw: 0.3, pitch: 0.1 });
+    m.slab({ x: -30, y: -8, z: -20, hx: 24, hz: 22, thickness: 3, col: STONE.dark, top: STONE.marble, seams: 8, yaw: 0.3, pitch: 0.1 });
     m.lathe({ x: -30, z: -20, col: STONE.marble, segments: 14 }, [
       [12, -1],
       [15, -4],
@@ -1273,14 +1294,14 @@ const DRESS_BUILDERS = {
   },
   /** The slabs this one fell with, tilted and drifting, some still carrying their columns. */
   'floor-slab'(m) {
-    m.slab({ x: -36, y: -5, z: 18, hx: 30, hz: 26, thickness: 3, col: STONE.dark, top: STONE.rubble, seams: 6, yaw: 0.3, pitch: 0.12, chip: 0.4 });
-    m.slab({ x: 142, y: 7, z: -22, hx: 34, hz: 30, thickness: 3, col: STONE.dark, top: STONE.rubble, seams: 7, roll: -0.1, chip: 0.3 });
-    m.slab({ x: 18, y: -16, z: -46, hx: 40, hz: 28, thickness: 3, col: STONE.dark, top: STONE.rubble, seams: 8, pitch: -0.18, chip: 0.5 });
-    m.slab({ x: 92, y: 12, z: -42, hx: 22, hz: 18, thickness: 2.4, col: STONE.dark, top: STONE.rubble, seams: 5, yaw: 0.8 });
-    m.slab({ x: -26, y: 9, z: 86, hx: 24, hz: 22, thickness: 2.4, col: STONE.dark, top: STONE.rubble, seams: 5, yaw: 0.5 });
-    m.column({ x: -40, y: -2, z: 14, r: 2.4, height: 15, col: STONE.marble, capital: 'ionic', broken: 0.3 });
-    m.column({ x: 150, y: 10, z: -30, r: 2.6, height: 18, col: STONE.marble });
-    m.column({ x: 8, y: -13, z: -50, r: 2.2, height: 12, col: STONE.marble, broken: 0.6 });
+    m.slab({ x: -36, y: -12, z: 18, hx: 30, hz: 26, thickness: 3, col: STONE.dark, top: STONE.rubble, seams: 6, yaw: 0.3, pitch: 0.12, chip: 0.4 });
+    m.slab({ x: 142, y: -8, z: -22, hx: 34, hz: 30, thickness: 3, col: STONE.dark, top: STONE.rubble, seams: 7, roll: -0.1, chip: 0.3 });
+    m.slab({ x: 18, y: -18, z: -46, hx: 40, hz: 28, thickness: 3, col: STONE.dark, top: STONE.rubble, seams: 8, pitch: -0.18, chip: 0.5 });
+    m.slab({ x: 92, y: -5, z: -42, hx: 22, hz: 18, thickness: 2.4, col: STONE.dark, top: STONE.rubble, seams: 5, yaw: 0.8 });
+    m.slab({ x: -26, y: -4, z: 86, hx: 24, hz: 22, thickness: 2.4, col: STONE.dark, top: STONE.rubble, seams: 5, yaw: 0.5 });
+    m.column({ x: -40, y: -9, z: 14, r: 2.4, height: 15, col: STONE.marble, capital: 'ionic', broken: 0.3 });
+    m.column({ x: 150, y: -5, z: -30, r: 2.6, height: 18, col: STONE.marble });
+    m.column({ x: 8, y: -15, z: -50, r: 2.2, height: 12, col: STONE.marble, broken: 0.6 });
     m.rubble({ x: 50, y: -3, z: -10, inner: 0, outer: 30, count: 12, seed: 9, min: 0.3, max: 1.2 });
   },
 };

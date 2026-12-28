@@ -1537,7 +1537,7 @@ export function refreshPassiveState(ctx, fighter, state) {
     fighter.unstoppable = unstoppable;
     fighter.glitchCloneChancePermille = glitchChance;
 }
-export function initialState(ctx, terrain = ctx.setup.terrain ?? arenaTerrain(ctx.setup.environment, entryPlacements(ctx.setup, ctx.cards)), terrainOwned = false) {
+export function initialState(ctx, terrain = ctx.setup.terrain ?? arenaTerrain(ctx.setup.environment, ctx.setup.arenaSeed ?? 1, entryPlacements(ctx.setup, ctx.cards)), terrainOwned = false) {
     const spots = [
         { x: 30 * UNIT, z: 50 * UNIT },
         { x: 70 * UNIT, z: 50 * UNIT },
@@ -1573,14 +1573,6 @@ export function initialState(ctx, terrain = ctx.setup.terrain ?? arenaTerrain(ct
         fighter.health = fighter.maxHealth;
         if (setup.carry !== undefined)
             applyFighterCarry(fighter, setup.carry);
-        // An entry card has already reshaped the arena by now. It is paid for
-        // from the fighter's Soul at entry, every duel it is carried into.
-        for (const cardId of setup.loadout) {
-            const entry = ctx.cards.get(cardId)?.entry;
-            if (entry === undefined || entry === null)
-                continue;
-            fighter.soul = Math.max(0, fighter.soul - (ctx.cards.get(cardId)?.soulCost ?? 0));
-        }
     }
     // Passive-granted fields and anchor structures exist from spawn.
     for (const fighter of state.fighters)
@@ -1609,6 +1601,32 @@ export function entryPlacements(setup, cards) {
         }
     }
     return placements;
+}
+/**
+ * The cards that resolve when their fighter enters, as timeline entries at
+ * tick 0: the fighter on side 0 first, then the fighter on side 1, each in
+ * loadout order. They come before anything a player places. Their sequence
+ * numbers are negative, so they can never collide with a placed card's.
+ */
+export function entryTimeline(ctx) {
+    const found = [];
+    for (const owner of [0, 1]) {
+        for (const cardId of ctx.setup.fighters[owner]?.loadout ?? []) {
+            if (ctx.cards.get(cardId)?.atEntry === true)
+                found.push({ owner, cardId, tick: 0, placedAt: 0, burn: null, atEntry: true });
+        }
+    }
+    // Numbered down from -1, so the first card on the timeline has the lowest number of all.
+    return found.map((placed, index) => ({ ...placed, seq: index - found.length }));
+}
+/** A timeline with its entry cards in front, unless they are already there. */
+function withEntryCards(ctx, timeline) {
+    if (timeline.some((placed) => placed.atEntry === true))
+        return timeline;
+    const entries = entryTimeline(ctx);
+    if (entries.length === 0)
+        return timeline;
+    return [...entries, ...timeline];
 }
 /** Snapshot the resources that roll over between duels in one combat round. */
 export function fighterCarry(fighter) {
@@ -1644,6 +1662,7 @@ function makeFighter(id, setup, at, terrain) {
             return surface < 0 ? 0 : surface;
         })(),
         climbCooldown: 0,
+        fallDrop: 0,
         health: maxHealth,
         maxHealth,
         energy: Math.min(60, maxEnergy),
@@ -1863,7 +1882,8 @@ export function runTimeline(ctx, timeline) {
     return plans.every((plan) => resolved.has(plan.triggerSeq)) ? second : first;
 }
 function simulateTimeline(ctx, timeline, clonePlans) {
-    const baseTerrain = ctx.terrain ?? ctx.setup.terrain ?? arenaTerrain(ctx.setup.environment, entryPlacements(ctx.setup, ctx.cards));
+    timeline = withEntryCards(ctx, timeline);
+    const baseTerrain = ctx.terrain ?? ctx.setup.terrain ?? arenaTerrain(ctx.setup.environment, ctx.setup.arenaSeed ?? 1, entryPlacements(ctx.setup, ctx.cards));
     const needsTerrain = timeline.some((placed) => {
         const spec = placed.cardId === null ? undefined : ctx.cards.get(placed.cardId);
         if (spec === undefined)
@@ -2295,7 +2315,8 @@ function checkCard(ctx, card, state) {
         // or its caster's own. That is a paradox for its caster. External failures
         // (dead, missing target, unmet condition, lock, barren ability block or a
         // failed success roll) do not put the caster in paradox.
-        const external = cause === 'dead' ||
+        const external = placed.atEntry === true ||
+            cause === 'dead' ||
             cause === 'no-target' ||
             cause === 'no-paradox' ||
             cause === 'condition' ||
@@ -3343,6 +3364,75 @@ function applyEffect(ctx, effect, caster, target, level, scale, state, tick, str
             }
             return 0;
         }
+        case 'raise-terrain': {
+            // Structure creation: a stone platform laid in the space directly under
+            // the target's feet. A fighter standing on ground is unaffected; one
+            // falling over nothing lands on it, and takes its fall.
+            if (fieldBlocksBuildingAt(state, target.x, target.z, tick))
+                return 0;
+            const terrain = mutableTerrain(state);
+            const half = Math.max(0, Math.floor(((effect.widthUnits ?? 5) * scale) / 2000));
+            const depth = Math.max(1, Math.floor(((effect.depthUnits ?? 2) * scale) / 1000));
+            // Its top a layer below the target's feet, so a falling fighter drops
+            // onto it and takes its fall; under a fighter standing on ground it is
+            // already solid stone, and changes nothing.
+            const under = Math.floor(target.y / UNIT) - 2;
+            const cx = wrapCoord(target.x);
+            const cz = wrapCoord(target.z);
+            for (let dz = -half; dz <= half; dz++) {
+                for (let dx = -half; dx <= half; dx++) {
+                    const x = Math.floor(cx / UNIT) + dx;
+                    const z = Math.floor(cz / UNIT) + dz;
+                    if (x < 0 || z < 0 || x >= terrain.width || z >= terrain.depth)
+                        continue;
+                    for (let layer = 0; layer < depth; layer++) {
+                        if (under - layer >= 0)
+                            terrain.build(x, under - layer, z, 'metal');
+                    }
+                }
+            }
+            addHook(state, caster.id, 'raise-terrain', 'laid a platform under the target', tick, { data: { width: half * 2 + 1, depth } });
+            return 0;
+        }
+        case 'shift-terrain': {
+            // Mass movement: the ground under the target moves down and away along a
+            // scar, each column's top layers dropping below its bottom. A thin tile is
+            // opened through, and whatever stood there falls.
+            const terrain = mutableTerrain(state);
+            const dx = target.x - caster.x;
+            const dz = target.z - caster.z;
+            const length = Math.max(isqrt(dx * dx + dz * dz), 1);
+            const stepX = Math.floor((dx * UNIT) / length);
+            const stepZ = Math.floor((dz * UNIT) / length);
+            const half = Math.max(0, Math.floor(((effect.widthUnits ?? 5) * scale) / 2000));
+            const reach = Math.max(1, Math.floor(((effect.lengthUnits ?? 9) * scale) / 1000));
+            const depth = Math.max(1, Math.floor(((effect.depthUnits ?? 4) * scale) / 1000));
+            let moved = 0;
+            for (let along = -Math.floor(reach / 2); along <= Math.floor(reach / 2); along++) {
+                for (let across = -half; across <= half; across++) {
+                    const x = Math.floor((target.x + stepX * along - stepZ * across) / UNIT);
+                    const z = Math.floor((target.z + stepZ * along + stepX * across) / UNIT);
+                    if (x < 0 || z < 0 || x >= terrain.width || z >= terrain.depth)
+                        continue;
+                    const top = terrain.topSolidY(x, z);
+                    if (top < 0)
+                        continue;
+                    for (let y = top; y >= 0; y--) {
+                        if (!terrain.isSolid(x, y, z))
+                            continue;
+                        terrain.clear(x, y, z);
+                        moved += 1;
+                        // The ground sinks by the depth of the shift. What sinks below the
+                        // arena's grid is lost to the sky.
+                        if (y - depth >= 0)
+                            terrain.build(x, y - depth, z, 'rock');
+                    }
+                }
+            }
+            if (moved > 0)
+                addHook(state, caster.id, 'shift-terrain', 'moved the ground under the target', tick, { data: { cells: moved } });
+            return 0;
+        }
         case 'build-bridge': {
             if (fieldBlocksBuildingAt(state, caster.x, caster.z, tick))
                 return 0;
@@ -4046,6 +4136,22 @@ function movePassively(ctx, fighter, opponent, tick, state) {
     if (fighter.dead)
         return;
     const terrain = state.terrain;
+    // A fighter already in a hole falls even though normal movement avoids
+    // holes, and nothing it is doing holds it up.
+    const under = landingSupport(terrain, Math.floor(fighter.x / UNIT), Math.floor(fighter.z / UNIT), fighter.y);
+    if (under < 0 && !voidWarded(fighter, state.tick)) {
+        fallOneLayer(fighter, terrain);
+        return;
+    }
+    // A fighter left above the ground, as when a platform is built to catch it
+    // one layer down, comes down onto it and takes the fall for the whole drop.
+    if (under >= 0 && under < fighter.y) {
+        applyFall(fighter, fighter.fallDrop + fighter.y - under, state.tick);
+        fighter.y = under;
+        fighter.fallDrop = 0;
+        fighter.velocity = { x: 0, z: 0 };
+        return;
+    }
     if (tick < fighter.lockedUntil) {
         fighter.velocity = { x: 0, z: 0 };
         return;
@@ -4071,12 +4177,6 @@ function movePassively(ctx, fighter, opponent, tick, state) {
     const oldX = fighter.x;
     const oldZ = fighter.z;
     const oldDist = distanceSquared(fighter, opponent);
-    // A fighter already in a hole falls even though normal movement avoids holes.
-    const under = landingSupport(terrain, Math.floor(fighter.x / UNIT), Math.floor(fighter.z / UNIT), fighter.y);
-    if (under < 0 && !voidWarded(fighter, state.tick)) {
-        placeOnTerrain(fighter, fighter.x, fighter.z, terrain, false, state, false);
-        return;
-    }
     if (mode.kind === 'waypoint') {
         const point = PATROL_POINTS[fighter.waypoint % PATROL_POINTS.length];
         const px = towardDelta(fighter, point.x * UNIT - fighter.x);
@@ -4326,6 +4426,36 @@ function applyFall(fighter, drop, tick = 0) {
         fighter.dead = true;
     }
 }
+/**
+ * How far below the arena's grid a fighter falls before it has left the space
+ * the fighters exist in, in layers.
+ */
+export const FALL_DEPTH_LAYERS = 8;
+/**
+ * A fighter over nothing sinks one layer this tick. Without the wrap-around
+ * passive it is a death hole: the fighter falls until it is gone. With it, the
+ * fighter falls through the whole space the fighters exist in, out of its
+ * bottom and back in at its top, still falling and still over the same cell,
+ * until something is built or left under it to land on.
+ */
+function fallOneLayer(fighter, terrain) {
+    if (!fighter.wrapAround) {
+        if (fighter.y > UNIT) {
+            fighter.y -= UNIT;
+        }
+        else {
+            fighter.y = 0;
+            fighter.health = 0;
+            fighter.dead = true;
+        }
+        return;
+    }
+    fighter.fallDrop += UNIT;
+    const next = fighter.y - UNIT;
+    fighter.y = next < -FALL_DEPTH_LAYERS * UNIT ? terrain.height * UNIT : next;
+    fighter.x = wrapCoord(fighter.x);
+    fighter.z = wrapCoord(fighter.z);
+}
 /** The surface a fighter lands on, including the top of a solid cell at its feet. */
 function landingSupport(terrain, x, z, y) {
     const feet = Math.floor(y / UNIT);
@@ -4355,17 +4485,9 @@ function placeOnTerrain(fighter, x, z, terrain, allowClimb, state, avoidHoles = 
         }
         if (avoidHoles)
             return false;
-        // A vertical death hole: keep falling until the fighter is gone.
         fighter.x = nx;
         fighter.z = nz;
-        if (fighter.y > UNIT) {
-            fighter.y -= UNIT;
-        }
-        else {
-            fighter.y = 0;
-            fighter.health = 0;
-            fighter.dead = true;
-        }
+        fallOneLayer(fighter, terrain);
         return true;
     }
     const climb = support - fighter.y;
@@ -4375,13 +4497,17 @@ function placeOnTerrain(fighter, x, z, terrain, allowClimb, state, avoidHoles = 
     fighter.z = nz;
     if (climb > 0) {
         fighter.y = support;
+        fighter.fallDrop = 0;
         // Climbing costs one movement tick per layer, capped so a tall wall is a
         // delay rather than an absolute prison. Kael's advance ignores obstacles.
         fighter.climbCooldown = fighter.unstoppable ? 0 : Math.min(6, Math.max(1, Math.floor((climb + UNIT - 1) / UNIT)));
     }
     else if (support < fighter.y) {
-        applyFall(fighter, fighter.y - support, state?.tick ?? 0);
+        // The fall is measured from where the fighter last stood, through every
+        // wrap of the space it fell through.
+        applyFall(fighter, fighter.fallDrop + fighter.y - support, state?.tick ?? 0);
         fighter.y = support;
+        fighter.fallDrop = 0;
     }
     return true;
 }
@@ -4419,6 +4545,7 @@ function teleportCell(fighter, x, z, state, grounded) {
     fighter.x = nx;
     fighter.z = nz;
     fighter.y = support;
+    fighter.fallDrop = 0;
     fighter.climbCooldown = 0;
     return true;
 }

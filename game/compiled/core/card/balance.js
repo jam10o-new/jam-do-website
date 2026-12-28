@@ -282,10 +282,19 @@ export function effectPoints(effect, level) {
                 (effect.passive.rewindParadox ? 18 : 0) +
                 (effect.passive.unstoppable ? 8 : 0) +
                 (effect.passive.equipment ? 0 : 0));
-        // An entry card reshapes the arena before the first tick: cover, high
-        // ground and crystal on its fighter's side.
+        // An entry effect reshapes the arena before the first tick: a great deal
+        // of cover, high ground, crystal and new ground on its fighter's side.
         case 'entry':
-            return 85;
+            return 120;
+        // Resolving as the fighter enters, before anything can answer it.
+        case 'on-entry':
+            return 12;
+        // A platform laid where it will catch a falling fighter.
+        case 'raise-terrain':
+            return 16;
+        // Opening the ground under a fighter, which may drop it out of the arena.
+        case 'shift-terrain':
+            return 26;
         case 'lose-life':
             return 60;
         case 'money':

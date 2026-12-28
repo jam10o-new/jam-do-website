@@ -473,6 +473,7 @@ export function matchStateOf(session) {
         lifeRules: {
             bottomLossLifeOverHalfBench: match.cfg.bottomLossLifeOverHalfBench,
             upsetLossLife: match.cfg.upsetLossLife,
+            verticalLifeDamagePerLevel: match.cfg.verticalLifeDamagePerLevel,
             collapseQuietRounds: match.cfg.collapseQuietRounds,
         },
         playerId: session.humanId,

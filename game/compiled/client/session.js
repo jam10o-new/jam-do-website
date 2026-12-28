@@ -15,9 +15,10 @@ import { EXAMPLES, SIGNATURE_ACTIONS } from '../content/examples.js';
 import { CHARACTERS } from '../content/characters.js';
 import { archetypeFighter, namedFighters, standardBody } from '../core/balance/fighters.js';
 import { addEntryCard, prepareLoadout } from '../core/balance/direct.js';
-import { ENVIRONMENTS, entryPlanOf, environmentOf } from '../core/battle/entry.js';
+import { ENVIRONMENTS, entryPlanOf, environmentFor, environmentOf } from '../core/battle/entry.js';
 import { ARCHETYPE_OF_COLOR } from '../core/wheel.js';
 import { duelSetup } from '../core/duel.js';
+import { buildTutorialBattle, tutorialDefFor } from '../core/tutorials.js';
 export const COLORS = ['red', 'yellow', 'blue', 'purple', 'green', 'orange'];
 export const COLOR_LABEL = {
     red: 'Red',
@@ -34,8 +35,12 @@ export function namedFighter(id) {
 export function startBattle(playerColor, botColor, seed) {
     return startBattleBetween(archetypeFighter(playerColor), archetypeFighter(botColor), seed);
 }
-/** Start a battle between any two fighters: colour archetypes or named characters. */
-export function startBattleBetween(player, bot, seed) {
+/**
+ * Start a battle between any two fighters: colour archetypes or named
+ * characters. A spectated battle has no human player: both fighters' checks
+ * are answered automatically, so two computer players can fight it to the end.
+ */
+export function startBattleBetween(player, bot, seed, spectate = false) {
     const playerColor = player.character.primary;
     const botColor = bot.character.primary;
     const rng = new Rng(seed);
@@ -88,11 +93,13 @@ export function startBattleBetween(player, bot, seed) {
         durationTicks: 300,
         fighters: [fighter(player, 0, playerLoadout), fighter(bot, 1, botLoadout)],
         // A piece of the Tower that fell away, fixed by the seed so a battle can be replayed.
-        environment: ENVIRONMENTS[Math.abs(Math.floor(seed)) % ENVIRONMENTS.length]?.id ?? 'floor-slab',
+        environment: environmentFor(undefined, seed).id,
+        // The tile is generated from the seed, so the same seed gives the same arena.
+        arenaSeed: Math.abs(Math.floor(seed)),
     };
     // The human chooses between multiple ways out of check; only a forced
     // single answer is played for them. The bot still answers its own checks.
-    const battle = new Battle(setup, cards, { autoAnswerCheck: ['unique', 'auto'] });
+    const battle = new Battle(setup, cards, { autoAnswerCheck: spectate ? ['auto', 'auto'] : ['unique', 'auto'] });
     const bots = new BattleBots(cards, {
         styles: ['balanced', 'balanced'],
         archetypes: [ARCHETYPE_OF_COLOR[playerColor], ARCHETYPE_OF_COLOR[botColor]],
@@ -116,13 +123,51 @@ export function startBattleBetween(player, bot, seed) {
     };
 }
 /**
+ * Start a tutorial puzzle: the named character is in check against a fixed
+ * timeline cut from a seeded bot battle. The opponent bot does not act; the
+ * player must find the signature placement that gets out of check and mates.
+ */
+export function startTutorialSession(characterId) {
+    const def = tutorialDefFor(characterId);
+    if (!def)
+        return null;
+    const built = buildTutorialBattle(def);
+    const player = built.player;
+    const opponent = built.opponent;
+    const signatures = (SIGNATURE_ACTIONS[player.character.id] ?? []).map((action) => action.name);
+    const rng = new Rng(def.seed);
+    const bots = new BattleBots(built.cards, { styles: def.styles, rng });
+    return {
+        battle: built.battle,
+        bots,
+        cards: built.cards,
+        compositions: built.compositions,
+        playerSide: 0,
+        playerColor: player.character.primary,
+        botColor: opponent.character.primary,
+        playerName: player.character.name,
+        botName: opponent.character.name,
+        colors: [player.character.primary, opponent.character.primary],
+        names: [player.character.name, opponent.character.name],
+        frozenOpponent: true,
+        tutorial: {
+            characterId: player.character.id,
+            characterName: player.character.name,
+            opponentName: opponent.character.name,
+            signatures,
+            lesson: def.lesson,
+        },
+    };
+}
+/**
  * Wrap a match duel in the same browser Session the standalone battle uses.
  * The human may be the attacker (side 0) or defender (side 1). The opponent
  * is played by the balanced temporal bot.
  */
 export function startDuelSession(attacker, defender, content, humanId, seed, carry) {
     const { setup, cards, compositions } = duelSetup(attacker, defender, content, {
-        environment: ENVIRONMENTS[Math.abs(Math.floor(seed)) % ENVIRONMENTS.length]?.id ?? 'floor-slab',
+        environment: environmentFor(undefined, seed).id,
+        arenaSeed: Math.abs(Math.floor(seed)),
         ...(carry === undefined ? {} : { carry }),
     });
     const playerSide = attacker.id === humanId ? 0 : 1;
@@ -301,6 +346,35 @@ export function availability(session, cardId, tick) {
         return { playable: false, reason: quick, tick: null, provisional: false };
     const problem = battle.canPlace(side, cardId, t);
     return { playable: problem === null, reason: problem, tick: problem === null ? t : null, provisional: false };
+}
+/**
+ * The nearest tick either side of `from` at which a card in the player's hand
+ * can be placed, judged exactly as a placement would be. A cheap refusal
+ * skips most ticks; only a tick that passes it is tried in full. The search
+ * reaches the whole timeline unless a `span` is given; a side with no such
+ * tick is null.
+ */
+export function nearbyPlayable(session, cardId, from, span) {
+    const battle = session.battle;
+    const side = session.playerSide;
+    const start = normalTick(from) ?? battle.now;
+    const reach = span === undefined ? battle.setup.durationTicks : Math.max(0, Math.floor(span));
+    const low = Math.max(0, start - reach);
+    const high = Math.min(battle.setup.durationTicks, start + reach);
+    const playableAt = (tick) => {
+        if (battle.quickCanPlace(side, cardId, tick) !== null)
+            return false;
+        return availability(session, cardId, tick).playable;
+    };
+    let before = null;
+    let after = null;
+    for (let tick = start - 1; tick >= low && before === null; tick -= 1)
+        if (playableAt(tick))
+            before = tick;
+    for (let tick = start + 1; tick <= high && after === null; tick += 1)
+        if (playableAt(tick))
+            after = tick;
+    return { before, after, searched: [low, high] };
 }
 function cardIds(session) {
     return session.battle.setup.fighters[session.playerSide]?.loadout ?? [];
@@ -507,7 +581,7 @@ export function stateOf(session, includeTerrain = false, viewTick) {
         colors: session.colors ?? [session.playerColor, session.botColor],
         names: session.names ?? [session.playerName, session.botName],
         // The piece of the Tower this duel is fought on, for the board's dressing and the battle header.
-        environment: environmentOf(battle.setup.environment),
+        environment: environmentOf(battle.setup.environment, battle.setup.arenaSeed ?? 1),
         fighters: state.fighters.map((f) => ({
             id: f.id,
             x: f.x,
@@ -543,6 +617,8 @@ export function stateOf(session, includeTerrain = false, viewTick) {
             cardId: placed.cardId,
             tick: placed.tick,
             placedAt: placed.placedAt,
+            // True for a card that resolved as its fighter entered, before anything was placed.
+            atEntry: placed.atEntry === true,
             leadTicks: placed.cardId === null ? 0 : (session.cards.get(placed.cardId)?.leadTicks ?? 0),
             name: placed.cardId === null ? 'burn' : (session.cards.get(placed.cardId)?.name ?? placed.cardId),
         })),
@@ -624,6 +700,7 @@ export function stateOf(session, includeTerrain = false, viewTick) {
         hooks: state.hooks.map((hook) => ({ kind: hook.kind, owner: hook.owner, tick: hook.tick, label: hook.label })),
         inCheck: [battle.inCheck(0), battle.inCheck(1)],
         canPass: battle.phase === 'revision',
+        ...(session.tutorial === undefined ? {} : { tutorial: session.tutorial }),
         ...(includeTerrain ? { terrain: terrainPayload(session) } : {}),
     };
 }
@@ -682,6 +759,15 @@ export function botTurn(session) {
     // fighter (or the human player) must answer; the bot must not get extra turns.
     if (battle.inCheck(0) || battle.inCheck(1))
         return;
+    if (session.frozenOpponent) {
+        if (battle.phase === 'revision') {
+            if (battle.turn === botSide && !battle.inCheck(botSide))
+                battle.pass();
+            return;
+        }
+        battle.advance();
+        return;
+    }
     if (battle.phase === 'revision') {
         session.bots.act(battle, [botSide]);
         if (!battle.over && battle.phase === 'revision' && battle.turn === botSide && !battle.inCheck(botSide))
@@ -691,6 +777,237 @@ export function botTurn(session) {
     session.bots.act(battle, [botSide]);
     if (!battle.over)
         battle.advance();
+}
+/**
+ * One tick of a spectated battle, fought by two computer players: both act,
+ * then time moves on. In the endgame, where fighters take turns placing what
+ * they have left, each passes when it has played what it wants to.
+ */
+export function spectateTurn(session) {
+    const battle = session.battle;
+    if (battle.over)
+        return;
+    // The engine answers both fighters' checks in a spectated battle, so there
+    // is nothing for a computer player to do while a check is being answered.
+    if (battle.inCheck(0) || battle.inCheck(1))
+        return;
+    session.bots.act(battle);
+    if (battle.over)
+        return;
+    if (battle.phase === 'revision') {
+        for (const side of [0, 1]) {
+            if (battle.turn === side && !battle.inCheck(side))
+                battle.pass();
+        }
+        return;
+    }
+    battle.advance();
+}
+/**
+ * Play a spectated battle all the way to its end at once, both computer
+ * players taking every turn, and return its final state. The frames of the
+ * whole battle can then be fetched once and replayed smoothly.
+ */
+export function spectateFinish(session) {
+    const battle = session.battle;
+    let still = 0;
+    for (let guard = 0; guard < 6000 && !battle.over; guard++) {
+        const before = battle.now;
+        spectateTurn(session);
+        if (battle.over)
+            break;
+        if (battle.now === before) {
+            still += 1;
+            // A check the engine has not answered yet: pass it on for the side in check.
+            if (battle.inCheck(0) || battle.inCheck(1)) {
+                if (battle.pass() === null)
+                    still = 0;
+            }
+            if (still > 60)
+                break;
+        }
+        else
+            still = 0;
+    }
+}
+const LIVE_OPTION_CACHE = new WeakMap();
+/**
+ * Every card in the player's hand that can be played, with a tick it can be
+ * played on: the exhaustive set of quick-play options.
+ *
+ * While time is moving, ticks up to and including the present are examined
+ * for each card. A placement on a past tick is exempt from lead time, and an
+ * option that is valid stays valid as the clock runs on with the same
+ * timeline, so these options are stable and can be played at any moment
+ * without pausing. A timeline change rechecks every option, and for any card
+ * that lost its option finds another playable tick if one exists. A card that
+ * can be played on the present tick is offered at once, even before any time
+ * has passed.
+ *
+ * While time is stopped (a check left open for the player, or the revision
+ * phase) every tick that could resolve it is examined: in check, every tick
+ * before the fighter would fall. This is the exhaustive set of ways out: one
+ * saving option for every card that has a saving placement. The stopped scan
+ * can be run in short budgeted steps so a long check scan never freezes play:
+ * options found so far are exact and already playable, and the next step
+ * continues where the last one stopped.
+ */
+function updateLivePlayableOptions(session, budgetMs) {
+    const battle = session.battle;
+    const side = session.playerSide;
+    const duration = battle.setup.durationTicks;
+    let cache = LIVE_OPTION_CACHE.get(session);
+    if (cache === undefined) {
+        cache = { key: '', mode: 'live', options: new Map(), checkedPastHigh: -1, scan: null };
+        LIVE_OPTION_CACHE.set(session, cache);
+    }
+    if (battle.over) {
+        cache.options.clear();
+        cache.key = '';
+        cache.scan = null;
+        return true;
+    }
+    const now = battle.now;
+    const inCheck = battle.inCheck(side);
+    const stopped = inCheck || battle.phase !== 'live';
+    const lastTimeline = battle.timeline[battle.timeline.length - 1];
+    const key = `${battle.phase}|${inCheck ? 1 : 0}|${battle.timeline.length}|${lastTimeline?.seq ?? 0}`;
+    const loadout = battle.setup.fighters[side]?.loadout ?? [];
+    const cardIds = loadout.filter((id) => {
+        const spec = session.cards.get(id);
+        return spec !== undefined && spec.kind !== 'entry';
+    });
+    const playableAt = (cardId, tick) => {
+        if (tick < 0 || tick >= duration)
+            return false;
+        if (battle.quickCanPlace(side, cardId, tick) !== null)
+            return false;
+        return battle.canPlace(side, cardId, tick) === null;
+    };
+    if (key !== cache.key) {
+        const previous = cache.options;
+        const next = new Map();
+        if (stopped) {
+            // Keep any previous option that still works before starting the scan.
+            const limit = inCheck ? Math.min(duration - 1, battle.deathTick(side) - 1) : duration - 1;
+            for (const cardId of cardIds) {
+                const prior = previous.get(cardId);
+                if (prior !== undefined && prior <= limit && playableAt(cardId, prior))
+                    next.set(cardId, prior);
+            }
+            cache.mode = 'stopped';
+            cache.options = next;
+            cache.scan = { tick: 0, cardIndex: 0, limit };
+            cache.checkedPastHigh = now - 1;
+            cache.key = key;
+        }
+        else {
+            // Time is moving: keep an option whose tick is still valid, and
+            // otherwise find the latest playable tick up to the present.
+            const present = Math.min(duration - 1, now);
+            for (const cardId of cardIds) {
+                const prior = previous.get(cardId);
+                if (prior !== undefined && prior <= present && playableAt(cardId, prior)) {
+                    next.set(cardId, prior);
+                    continue;
+                }
+                for (let tick = present; tick >= 0; tick--) {
+                    if (playableAt(cardId, tick)) {
+                        next.set(cardId, tick);
+                        break;
+                    }
+                }
+            }
+            cache.mode = 'live';
+            cache.options = next;
+            cache.scan = null;
+            cache.checkedPastHigh = present - 1;
+            cache.key = key;
+            return true;
+        }
+    }
+    else if (cache.mode === 'live') {
+        // Timeline and phase unchanged; only ticks that have just been passed (and
+        // the present tick, which changes from one call to the next) are new.
+        const from = Math.max(0, cache.checkedPastHigh + 1);
+        const to = Math.min(duration - 1, now);
+        if (to >= from) {
+            for (const cardId of cardIds) {
+                if (cache.options.has(cardId))
+                    continue;
+                for (let tick = from; tick <= to; tick++) {
+                    if (playableAt(cardId, tick)) {
+                        cache.options.set(cardId, tick);
+                        break;
+                    }
+                }
+            }
+            cache.checkedPastHigh = to - 1;
+        }
+        return true;
+    }
+    // Stopped mode: advance the exhaustive per-card tick scan within the budget.
+    const scan = cache.scan;
+    if (!scan)
+        return true;
+    const deadline = budgetMs === Infinity ? Infinity : performance.now() + budgetMs;
+    // Tick-major scan: every card is tried at each tick in turn, so the
+    // earliest saving placement of every card surfaces as soon as the scan
+    // reaches its tick, without waiting for another card's long tail.
+    while (scan.tick <= scan.limit) {
+        const tick = scan.tick;
+        while (scan.cardIndex < cardIds.length) {
+            const cardId = cardIds[scan.cardIndex];
+            scan.cardIndex += 1;
+            if (cache.options.has(cardId))
+                continue;
+            if (playableAt(cardId, tick))
+                cache.options.set(cardId, tick);
+            if (performance.now() >= deadline)
+                return false;
+        }
+        scan.tick += 1;
+        scan.cardIndex = 0;
+    }
+    cache.scan = null;
+    return true;
+}
+function liveOptionList(session) {
+    const battle = session.battle;
+    const side = session.playerSide;
+    const cache = LIVE_OPTION_CACHE.get(session);
+    if (cache === undefined)
+        return [];
+    const result = [];
+    if (battle.over)
+        return result;
+    const loadout = battle.setup.fighters[side]?.loadout ?? [];
+    for (const cardId of loadout) {
+        const spec = session.cards.get(cardId);
+        if (spec === undefined || spec.kind === 'entry')
+            continue;
+        const tick = cache.options.get(cardId);
+        if (tick !== undefined)
+            result.push({ cardId, tick });
+    }
+    return result;
+}
+/**
+ * Every playable quick-play option, computed exhaustively in one call. Used by
+ * tests and callers that do not need to spread a long check scan over time.
+ */
+export function livePlayableOptions(session) {
+    updateLivePlayableOptions(session, Infinity);
+    return liveOptionList(session);
+}
+/**
+ * One budgeted step of quick-play option enumeration. In live play and short
+ * scans `complete` is true on the first call; a long check scan returns exact
+ * options found so far with `complete: false`, and the next call continues.
+ */
+export function livePlayableOptionsStep(session, budgetMs = 12) {
+    const complete = updateLivePlayableOptions(session, budgetMs);
+    return { options: liveOptionList(session), complete };
 }
 /** Cards the player holds whose costs consume them for the rest of the match. */
 export function defaultHandoverLocks(session) {
@@ -721,9 +1038,17 @@ export function handOverToBot(session, locked) {
     const reserved = [...new Set(requested.map(String))].filter((id) => playerLoadout.includes(id));
     battle.handOver(session.playerSide, reserved);
     for (let guard = 0; guard < 10000 && !battle.over; guard++) {
-        session.bots.act(battle, undefined, reserved);
-        if (!battle.over)
-            battle.advance();
+        if (session.frozenOpponent) {
+            if (battle.phase === 'revision')
+                battle.pass();
+            else
+                battle.advance();
+        }
+        else {
+            session.bots.act(battle, undefined, reserved);
+            if (!battle.over)
+                battle.advance();
+        }
     }
     if (!battle.over)
         throw new Error('the bot could not finish the battle');

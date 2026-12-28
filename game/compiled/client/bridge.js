@@ -90,6 +90,9 @@ export const engine = {
     newBattle(requestBody = {}) {
         return request('newBattle', [requestBody]);
     },
+    newTutorial(requestBody = {}) {
+        return request('newTutorial', [requestBody]);
+    },
     state(session, tick = null) {
         return request('state', [session, tick]);
     },
@@ -98,6 +101,12 @@ export const engine = {
     },
     playable(session, tick = null) {
         return request('playable', [session, tick]);
+    },
+    nearbyPlayable(session, cardId, fromTick, span) {
+        return request('nearbyPlayable', span === undefined ? [session, cardId, fromTick] : [session, cardId, fromTick, span]);
+    },
+    liveOptions(session) {
+        return request('liveOptions', [session]);
     },
     mayPlay(session, tick = null) {
         return request('mayPlay', [session, tick]);
@@ -116,6 +125,12 @@ export const engine = {
     },
     advance(session) {
         return request('advance', [session]);
+    },
+    spectateTurn(session) {
+        return request('spectateTurn', [session]);
+    },
+    spectateFinish(session) {
+        return request('spectateFinish', [session]);
     },
     pass(session) {
         return request('pass', [session]);

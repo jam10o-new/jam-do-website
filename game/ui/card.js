@@ -48,6 +48,8 @@ export const EFFECT_GLYPHS = {
   field: '◍',
   'reality-patch': '◈',
   construct: '♜',
+  'raise-terrain': '▣',
+  'shift-terrain': '◈',
   'paradox-strike': '⟁',
   'vulnerability-strike': '✸',
   'flaw-strike': '✹',
@@ -94,6 +96,8 @@ const EFFECT_SHORT = {
   'harvest-chroma': () => 'HARVEST',
   'build-bridge': () => 'BRIDGE',
   'build-structure': () => 'BUILD',
+  'raise-terrain': () => 'CATCH',
+  'shift-terrain': () => 'DROP',
   'anti-chroma-field': () => 'ANTI-CHROMA',
   invulnerable: () => 'WARD',
   'void-ward': () => 'VOID WARD',
@@ -201,8 +205,10 @@ export function cardModel(view, extra = {}) {
   const rarity = RARITY[view.rarity] ? view.rarity : 'foundational';
   const level = Math.max(1, Number(view.level ?? extra.level) || 1);
   const passive = view.passiveSpec ?? null;
-  // An entry card is never placed, so it has no lead, range or cooldown: only what it costs at entry.
-  const entry = view.kind === 'entry' || view.entry ? view.entry ?? { name: view.name, description: '' } : null;
+  // A card that resolves on entry is never placed, so it has no lead, range or cooldown: only what it costs at entry.
+  // Its face says what it does then: the arena it builds, or its other effects.
+  const onEntry = view.kind === 'entry';
+  const entry = onEntry ? (view.entry ?? { name: view.name, description: effectSummary(view) || (view.passiveSpec ? passiveShort(view.passiveSpec, Number(view.previewLevel) || level).join(' · ') : '') }) : null;
   const meta = [];
   if (view.massCost) meta.push(['cube', view.massCost]);
   if (view.soulCost) meta.push(['drop', view.soulCost]);
@@ -515,7 +521,7 @@ export function paintFace(ctx, model, state, w) {
     ctx.fillText(model.kind === 'entry' ? 'AT ENTRY' : 'PASSIVE', 12.4, zoneTop + 4.2);
     ctx.font = `600 ${compact ? fs(9) : 7.5}px ${FONT.ui}`;
     ctx.fillStyle = '#ffffff';
-    const text = model.kind === 'entry' ? model.entry?.description || 'Reshapes the arena before the battle starts' : model.passive.join(' · ') || 'Changes how the fighter moves';
+    const text = model.kind === 'entry' ? model.entry?.description || 'Resolves as its fighter enters, before anything can be placed' : model.passive.join(' · ') || 'Changes how the fighter moves';
     const lines = wrapText(ctx, text, 77, compact ? 2 : 3);
     const step = compact ? fs(9.6) : 8;
     lines.forEach((line, index) => ctx.fillText(line, 12.4, zoneTop + 11.6 + index * step));

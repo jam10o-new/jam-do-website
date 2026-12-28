@@ -1,11 +1,13 @@
 /* The player. The battle engine runs in the browser (in a Web Worker when available); this file drives the views. All drawing lives in ./ui and ./gl. */
 import { engine } from './compiled/client/bridge.js';
 import { CHARACTERS } from './compiled/content/characters.js';
+import { TUTORIALS } from './compiled/content/tutorials.js';
 import { createViewHandle } from './compiled/client/net.js';
 import { BoardView } from './gl/board.js';
 import { TowerView } from './gl/tower.js';
 import { Backdrop } from './ui/backdrop.js';
 import { battleCamera } from './gl/world.js';
+import { ReplayCam } from './gl/replay-cam.js';
 import { cardModel, createCard, disposeCard, paint, repaintCards } from './ui/card.js';
 import { overlay, hideInfoTip, bindInfoTerms } from './ui/overlay.js';
 import { fx } from './ui/fx.js';
@@ -16,15 +18,20 @@ import { COLORS, FONT, HEX, RARITY, T, clamp, hexRgba, mix, reducedMotion } from
 const PLAY_TICKS_PER_SECOND = 8;
 const DOUBLE_TAP_MS = 280;
 const SWIPE_PLAY_PX = 36;
-// While paused, turning the view one radian around the board moves the
-// timeline by this many ticks. A full turn is a little over a hundred ticks.
-const ROTATE_SCRUB_TICKS_PER_RADIAN = 22;
 const MATCH_TICKS_PER_SECOND = 10;
 const TAU = Math.PI * 2;
 /** The card on the timeline the player is looking at, if any: its line is drawn on the board. */
 let inspectedSeq = null;
+/**
+ * For the selected card, when it cannot be played under the playhead: the
+ * nearest tick before and the nearest tick after at which it can. Both are
+ * shown on the timeline, and the buttons above the hand play it there.
+ */
+let nearbyTicks = null;
+let nearbyToken = 0;
 
 const $ = (id) => document.getElementById(id);
+const TUTORIAL_BY_ID = new Map(TUTORIALS.map((def) => [def.characterId, def]));
 
 /** Netcode seams: attach a NetLink here to mirror view actions between browsers. */
 const battleHandle = createViewHandle('battle');
@@ -82,9 +89,43 @@ if (document.fonts) {
   document.fonts.ready.then(() => repaintCards()).catch(() => {});
 }
 
-let activeView = 'menu';
+let activeView = 'title';
 const battleBoard = new BoardView($('board'), $('boardOverlay'), $('battleShell'));
-const towerView = new TowerView($('towerCanvas'), $('towerOverlay'), $('matchStage'));
+/** The camera that follows a fight nobody is playing: the review of a battle, when switched on. */
+const reviewCam = new ReplayCam(battleBoard);
+let autoCamera = false;
+
+/**
+ * The start screen's battle, fought by two computer players. Each battle plays
+ * at the speed of a real one, then its replay is shown once at double speed,
+ * then the next pair of fighters begins. A replay camera follows the fight.
+ */
+const titleBoard = new BoardView($('titleBoard'), $('titleOverlay'), $('titleStage'));
+const titleCam = new ReplayCam(titleBoard);
+// Both battle boards hand their arena to the world scene, so the arena and the
+// Tower are drawn with one depth test instead of on separate layers.
+const receiveArenaMesh = (data) => (backdrop.world ? backdrop.world.setArena(data) : false);
+battleBoard.onMesh = receiveArenaMesh;
+titleBoard.onMesh = receiveArenaMesh;
+const TITLE_FIGHTERS = CHARACTERS.map((character) => character.id);
+const titleFight = {
+  session: null,
+  busy: false,
+  state: null,
+  frames: null,
+  baseTops: null,
+  /** Where the title battle's playback is, in ticks, as a fraction: it plays smoothly between frames. */
+  playPos: 0,
+  /** The stretch worth watching at the end (a checkmate and a few ticks past it), replayed once. */
+  range: null,
+  loopsLeft: 0,
+  terrainIndex: -1,
+  lastFloor: -1,
+  /** Changes whenever the screen is left or re-entered, so a battle still loading for the old visit is dropped. */
+  epoch: 0,
+  lastPair: '',
+};
+const towerView = new TowerView(backdrop.world, $('towerOverlay'), $('matchStage'));
 
 /* --------------------------------------------------------------- session --- */
 
@@ -101,11 +142,18 @@ let selectedCardVersion = 0;
 let lastHudFloor = -1;
 let handButtons = new Map();
 let battleMarks = { prospective: null, playhead: null, duration: 300 };
-let scrubbingTimeline = false;
 let statusMessage = '';
 let battlePlaying = false;
 let scrubbed = false;
 let resumeAfterSelect = false;
+/** The exhaustive live quick-play options and the key of the battle state they belong to. */
+let playableOffers = [];
+let playableOffersFresh = new Map();
+let playableOffersResolved = '';
+let playableOffersLoading = false;
+let playableOffersRunning = false;
+let playableOffersPending = false;
+let reactiveKey = '';
 let playability = new Map();
 let playabilityLoaded = false;
 let playabilityKey = '';
@@ -118,6 +166,7 @@ let battleEpoch = 0;
 let scrubRefreshTimer = 0;
 let pendingSelection = null;
 let battleInMatch = false;
+let tutorialId = null;
 let lockedCards = new Set();
 /** Cards the player explicitly unlocked; match-consumable cards lock by default. */
 let unlockedCards = new Set();
@@ -132,12 +181,9 @@ let matchTickClock = 0;
 let activeDuelBattleId = null;
 let matchHoverLotId = null;
 let fxFloor = -1;
-let scrubTarget = null;
 /** How many extra ticks playback loops past a check or checkmate. */
 const AFTER_FINISH_TICKS = 6;
-let lastGlideFx = 0;
 let rewindUntil = 0;
-let lastPlayIcon = '';
 let hintShown = false;
 let matchEndShown = false;
 
@@ -147,10 +193,11 @@ function defaultStatus() {
     return `Battle over: ${state.winner === null ? 'draw' : `${state.names[state.winner]} wins`} (${state.reason})`;
   }
   if (Array.isArray(state.inCheck) && state.inCheck[state.playerSide]) {
-    return 'You are in check. Move the playhead and place a card that gets you out of it; past ticks are allowed.';
+    if (tutorialId) return 'Tutorial: you are in check. Play one of the saving options on the left, or select a signature card to find and play the tick that answers the check and checkmates.';
+    return 'You are in check. Play one of the saving options on the left, or select a card to read it and find a tick that gets you out.';
   }
   if (state.phase === 'revision') {
-    return 'Time has stopped. Move the playhead and place a card to revise the battle.';
+    return 'Time has stopped. Play an option on the left, or select a card to revise the battle.';
   }
   return '';
 }
@@ -171,18 +218,18 @@ function menuOpen() {
 }
 
 function updateButtons() {
-  const toggle = $('playToggle');
-  toggle.disabled = !state || busy;
-  const icon = battlePlaying ? 'pause' : 'play';
-  if (icon !== lastPlayIcon) {
-    lastPlayIcon = icon;
-    toggle.innerHTML = svgIcon(icon, 26);
-  }
-  toggle.setAttribute('aria-label', battlePlaying ? 'Pause' : 'Play');
-  toggle.classList.toggle('on', !battlePlaying);
-  $('handover').disabled = !state || busy || state.over;
+  // The replay camera is offered once a battle is over and being reviewed.
+  const camera = $('autoCamera');
+  camera.classList.toggle('hidden', !state || !state.over);
+  camera.setAttribute('aria-pressed', String(autoCamera));
+  const handover = $('handover');
+  handover.classList.toggle('hidden', Boolean(tutorialId));
+  handover.disabled = !state || busy || state.over || Boolean(tutorialId);
   updateBattleCompletionToggle();
+  updateBattleMatchBanner();
+  updateBattleTutorialBanner();
   updateHand();
+  renderReactive();
 }
 
 $('start').addEventListener('click', async () => {
@@ -190,6 +237,14 @@ $('start').addEventListener('click', async () => {
   busy = true;
   menuMessage('');
   try {
+    if (menuMode === 'tutorial') {
+      // The tutorial battles are not available yet; the tab is where they will be started from.
+      return;
+    }
+    if (lockedNamed(picks.you) || (menuMode === 'duel' && lockedNamed(resolveFoe()))) {
+      menuMessage('That fighter is locked until their tutorial is beaten. Clear it in the Tutorial tab first.');
+      return;
+    }
     if (menuMode === 'tower') {
       await startTowerMatch();
       return;
@@ -231,11 +286,14 @@ async function enterBattleSession(sessionId, initialState, fromMatch) {
   session = sessionId;
   state = initialState;
   battleInMatch = Boolean(fromMatch);
+  tutorialId = state && state.tutorial ? String(state.tutorial.characterId) : null;
   // Match-consumable cards are locked against bot handover by default. An
   // explicit unlock by the player persists by card id across duels in the match.
   for (const card of Array.isArray(state.hand) ? state.hand : []) {
     if (card.matchConsumable && !unlockedCards.has(card.id)) lockedCards.add(card.id);
   }
+  cancelMatchDuelReturn();
+  resetPlayableOffers();
   resetBattleCompletion();
   baseTops = Int16Array.from(state.terrain.tops);
   terrainApplied = 0;
@@ -251,6 +309,7 @@ async function enterBattleSession(sessionId, initialState, fromMatch) {
   battlePlaying = true;
   scrubbed = false;
   resumeAfterSelect = false;
+  inspectedSeq = null;
   advanceClock = 0;
   advanceInFlight = false;
   battleEpoch++;
@@ -279,9 +338,12 @@ async function enterBattleSession(sessionId, initialState, fromMatch) {
   setStatus('');
   show('battle');
   updateButtons();
-  if (!fromMatch && !hintShown) {
+  requestPlayableOffers();
+  if (tutorialId) {
+    setStatus('Tutorial: you are in check. Play the signature action at the right tick to get out and checkmate.', 'info');
+  } else if (!fromMatch && !hintShown) {
     hintShown = true;
-    setStatus('Tap a card to read it. Swipe it up, or double-tap it, to play it at the tick under the playhead.', 'info');
+    setStatus('Tap a card to read it and pause. Quick-play options appear on the left; swipe a card up, double-tap it, or tap an option to play it.', 'info');
     window.setTimeout(() => {
       if (statusMessage.startsWith('Tap a card')) setStatus('');
     }, 8000);
@@ -323,8 +385,31 @@ function showBattleCompletion() {
   updateBattleCompletionToggle();
 }
 
+function tutorialWon() {
+  return Boolean(tutorialId && state && state.over && state.winner === state.playerSide && !battleTimedOut);
+}
+
+/** Keep a beaten tutorial in the browser, unlocking that named fighter. */
+function markTutorialCleared(characterId) {
+  const all = clearedTutorials();
+  if (all[characterId] === true) return false;
+  all[characterId] = true;
+  try {
+    localStorage.setItem(TUTORIAL_KEY, JSON.stringify(all));
+  } catch (error) {
+    /* the browser may refuse storage; the session still counts */
+  }
+  return true;
+}
+
 function maybeShowBattleComplete() {
   if (!state || !state.over) return;
+  // A Tower duel goes back to the match UI by itself; only a free duel shows its result sheet.
+  if (battleInMatch) {
+    scheduleMatchDuelReturn();
+    return;
+  }
+  if (tutorialId && tutorialWon()) markTutorialCleared(tutorialId);
   if (completionShown) return;
   completionShown = true;
   renderBattleCompletion();
@@ -344,15 +429,32 @@ function renderBattleCompletion() {
   if (!head || !body) return;
   const names = Array.isArray(state.names) ? state.names : ['Fighter 1', 'Fighter 2'];
   const winner = state.winner;
-  if (title) title.textContent = battleInMatch ? 'Duel complete' : 'Battle complete';
-  if (title) title.dataset.text = title.textContent;
+  const tutorial = tutorialId && state.tutorial ? state.tutorial : null;
+  const wonTutorial = Boolean(tutorial && tutorialWon());
+  if (title) {
+    title.textContent = tutorial
+      ? wonTutorial
+        ? 'Tutorial complete'
+        : battleTimedOut
+          ? 'Time ran out'
+          : 'Tutorial failed'
+      : battleInMatch
+        ? 'Duel complete'
+        : 'Battle complete';
+    title.dataset.text = title.textContent;
+  }
   if (review) review.textContent = 'Review timeline';
-  if (proceed) proceed.textContent = battleInMatch ? 'Return to Tower' : 'Battle select';
+  if (proceed) proceed.textContent = tutorial ? 'Tutorials' : battleInMatch ? 'Return to Tower' : 'Battle select';
 
   fillContainer(head, []);
   const winnerName = winner === null || winner === undefined ? null : names[winner];
-  const resultText =
-    winnerName === null
+  const resultText = tutorial
+    ? wonTutorial
+      ? `Checkmate — ${tutorial.characterName} wins`
+      : battleTimedOut
+        ? 'Time ran out — tutorial not cleared'
+        : 'Not cleared — try the puzzle again'
+    : winnerName === null
       ? battleInMatch
         ? 'Draw. The defender advances.'
         : 'Draw'
@@ -434,19 +536,61 @@ function renderBattleCompletion() {
   if (battleTimedOut) {
     body.append(makeEl('p', 'result-reason', 'Your time ran out, so the bot finished the battle with the cards you left unlocked.'));
   }
-  body.append(
-    makeEl(
-      'div',
-      'result-note',
-      battleInMatch
-        ? 'Look back through the timeline, then return to the Tower. The next auction waits for you.'
-        : 'Look back through the timeline. Battle result reopens this summary.',
-    ),
-  );
+  if (tutorial) {
+    body.append(
+      makeEl(
+        'div',
+        'result-note',
+        wonTutorial
+          ? `Tutorial cleared. ${tutorial.characterName} is unlocked in duels and the Tower. ${tutorial.lesson}`
+          : battleTimedOut
+            ? `The bot finished this puzzle when time ran out. Play the tutorial again to clear it.`
+            : `The check was not answered with a checkmate. Play the tutorial again and use the signature action at the right tick.`,
+      ),
+    );
+  } else {
+    body.append(
+      makeEl(
+        'div',
+        'result-note',
+        battleInMatch
+          ? 'Look back through the timeline, then return to the Tower. The next auction waits for you.'
+          : 'Look back through the timeline. Battle result reopens this summary.',
+      ),
+    );
+  }
+}
+
+/** The timer that takes a player back to the Tower once their match duel is over. */
+let matchDuelReturnTimer = 0;
+
+function cancelMatchDuelReturn() {
+  if (matchDuelReturnTimer) {
+    clearTimeout(matchDuelReturnTimer);
+    matchDuelReturnTimer = 0;
+  }
+}
+
+/**
+ * A match duel never waits on its result sheet. Once it is over, by
+ * checkmate, stalemate or the battle's time limit, the player is taken back
+ * to the Tower a moment later, where the host resolves the duel and the
+ * match carries on on its own clock.
+ */
+function scheduleMatchDuelReturn() {
+  if (!battleInMatch || !state || !state.over || matchDuelReturnTimer) return;
+  const sessionAtEnd = session;
+  const delay = battleTimedOut ? 900 : 1600;
+  matchDuelReturnTimer = window.setTimeout(() => {
+    matchDuelReturnTimer = 0;
+    if (!battleInMatch || session !== sessionAtEnd || activeView !== 'battle') return;
+    void returnToMatchFromDuel();
+  }, delay);
 }
 
 async function returnToMatchFromDuel() {
   if (!matchId || !battleInMatch) return;
+  cancelMatchDuelReturn();
   const modal = $('battleComplete');
   if (modal) modal.classList.add('hidden');
   completionShown = false;
@@ -458,6 +602,14 @@ async function returnToMatchFromDuel() {
   frames = null;
   stepResources = null;
   baseTops = null;
+  battlePlaying = false;
+  battleDeadline = 0;
+  tutorialId = null;
+  inspectedSeq = null;
+  selectedCard = null;
+  selectedCardVersion++;
+  resetPlayableOffers();
+  overlay.hide();
   updateBattleCompletionToggle();
   const hand = $('hand');
   if (hand) hand.innerHTML = '';
@@ -481,6 +633,21 @@ function updateBattleMatchBanner() {
   const role = duel.humanSide === 0 ? 'attacker' : 'defender';
   const witness = duel.witnessName ? ` · witness ${duel.witnessName}` : '';
   banner.textContent = `Match round ${matchState.round} · ${duel.attackerName} vs ${duel.defenderName} — you are the ${role}${witness}`;
+}
+
+/** The tutorial brief: the character's signature playstyle lesson, shown over the arena. */
+function updateBattleTutorialBanner() {
+  const banner = $('battleTutorialBanner');
+  if (!banner) return;
+  const tutorial = state && tutorialId && state.tutorial ? state.tutorial : null;
+  if (!tutorial) {
+    banner.classList.add('hidden');
+    if (banner.textContent) banner.textContent = '';
+    return;
+  }
+  const text = `Tutorial · ${tutorial.characterName} — ${tutorial.lesson}`;
+  if (banner.textContent !== text) banner.textContent = text;
+  banner.classList.remove('hidden');
 }
 
 async function refreshBattleFrames() {
@@ -613,7 +780,11 @@ function cardStatus(card) {
 
 function notPlayableMessage(status, tick) {
   if (status && status.checking) return `Checking playability at tick ${tick}…`;
-  if (status && status.reason) return `Not playable at tick ${tick}: ${status.reason}. Scrub the timeline to another tick.`;
+  if (status && status.reason) {
+    return selectedCard
+      ? `Not playable at tick ${tick}: ${status.reason}.`
+      : `Not playable at tick ${tick}: ${status.reason}. Tap a quick-play option on the left, or select the card to see nearby ticks where it can be played.`;
+  }
   return `Not playable at tick ${tick}.`;
 }
 
@@ -770,7 +941,7 @@ function updateHand() {
     paint(entry.ref, cardModel(card), { off: !playable && !checking && !isEntry, dim: !isEntry && (checking || Boolean(busy) || Boolean(state.over)), locked, selected, entry: isEntry });
     entry.root.setAttribute('aria-disabled', String(isEntry || !playable || busy || Boolean(state.over)));
     const reason = isEntry
-      ? 'Entry card: it reshaped the arena before the battle began and is never placed'
+      ? 'On entry: this card resolves as its fighter enters, before anything can be placed, and is never placed'
       : checking
         ? 'Checking whether this card can be played'
         : playable
@@ -846,7 +1017,7 @@ function battleCardStatus(card) {
     if (card.reason === 'crippled') return { text: 'Crippled: this card is disabled for the rest of the battle.', tone: 'warn' };
     if (card.reason === 'used') return { text: 'Used up: this card has already been played this battle.', tone: 'warn' };
     if (card.reason === 'locked') return { text: `Locked: unlocks at level ${card.lockedUntilLevel ?? card.previewLevel ?? '?'}.`, tone: 'warn' };
-    if (card.reason === 'entry') return { text: 'Entry card: it reshaped the arena before the first tick and is never placed.', tone: 'info' };
+    if (card.reason === 'entry') return { text: 'On entry: this card resolves as its fighter enters, on the first tick, before anything can be placed. It is never placed itself.', tone: 'info' };
     return { text: status.reason || 'Unavailable.', tone: 'warn' };
   }
   if (state && state.over) return { text: 'Battle over. This card can no longer be played.', tone: 'warn' };
@@ -884,6 +1055,8 @@ function syncBattleOverlay() {
 function resetViewToNow() {
   clearScrubRefresh();
   scrubbed = false;
+  inspectedSeq = null;
+  threatsKey = '';
   const last = frames ? frames.length - 1 : state.now;
   scrubTick = clamp(state.now, 0, last);
   playPos = scrubTick;
@@ -899,11 +1072,14 @@ function resetViewToNow() {
 function cancelSelection(resume) {
   selectedCard = null;
   selectedCardVersion++;
+  nearbyTicks = null;
+  nearbyToken++;
+  renderNearby();
   pendingSelection = null;
   setStatus('');
   const shouldResume = resume && resumeAfterSelect;
   resumeAfterSelect = false;
-  if (shouldResume && state && !state.over && state.phase === 'live') {
+  if (shouldResume && state && !state.over) {
     battlePlaying = true;
     resetViewToNow();
   }
@@ -930,11 +1106,19 @@ async function runSelectCard(card) {
     return false;
   }
   selectedCard = card.id;
-  if (!state.over && battlePlaying) {
+  // Selecting a card pauses a live battle for reading. Deselecting it resumes
+  // live play; this is the canonical way to pause the view.
+  if (!state.over) {
     resumeAfterSelect = true;
-    battlePlaying = false;
-    advanceClock = 0;
-    clearScrubRefresh();
+    if (battlePlaying) {
+      battlePlaying = false;
+      advanceClock = 0;
+      clearScrubRefresh();
+    }
+    if (inspectedSeq !== null) {
+      inspectedSeq = null;
+      threatsKey = '';
+    }
     updateButtons();
   }
   updateHand();
@@ -953,7 +1137,7 @@ async function runSelectCard(card) {
           : card.reason === 'crippled'
             ? 'This card is crippled.'
             : card.reason === 'entry'
-              ? 'This entry card reshaped the arena before the battle began. It is never placed.'
+              ? 'This card resolves as its fighter enters, before anything can be placed. It is never placed.'
               : (card.reason ?? 'This card is unavailable.');
     setStatus(reason);
     updateHand();
@@ -968,14 +1152,196 @@ async function runSelectCard(card) {
   const currentCard = state.hand.find((candidate) => candidate.id === card.id) ?? card;
   const here = cardStatus(currentCard);
   setStatus(here.playable ? '' : notPlayableMessage(here, currentPlayTick()));
+  // A card that cannot be played here shows where it can be.
+  if (!here.playable && !here.checking && currentCard.usable) void loadNearbyTicks(card.id);
+  else {
+    nearbyTicks = null;
+    nearbyToken++;
+  }
   updateHand();
+  renderNearby();
   return selectedCard === card.id;
+}
+
+/**
+ * Find the nearest ticks either side of the playhead at which the selected
+ * card can be played. Each is judged exactly as placing it there would be.
+ */
+async function loadNearbyTicks(cardId) {
+  if (!session || !state) return;
+  const token = ++nearbyToken;
+  const tick = currentPlayTick();
+  const version = state.timelineVersion ?? 0;
+  const result = await engine.nearbyPlayable(session, cardId, tick);
+  if (token !== nearbyToken || !state || selectedCard !== cardId) return;
+  if (!result || result.error) {
+    nearbyTicks = null;
+    renderNearby();
+    return;
+  }
+  nearbyTicks = { cardId, version, tick, before: result.before ?? null, after: result.after ?? null };
+  renderNearby();
+}
+
+/** Forget where the selected card can be played, and look again if it is still selected. */
+function refreshNearby() {
+  nearbyToken++;
+  nearbyTicks = null;
+  renderNearby();
+  if (state && selectedCard && !state.over) {
+    const card = state.hand.find((candidate) => candidate.id === selectedCard);
+    if (card && card.usable) void loadNearbyTicks(selectedCard);
+  }
+}
+
+/** Show where the selected card can be played: marks on the timeline, and a button for each. */
+function renderNearby() {
+  const box = $('jumpPlay');
+  const version = state ? (state.timelineVersion ?? 0) : 0;
+  const found = nearbyTicks && state && !state.over && nearbyTicks.cardId === selectedCard && nearbyTicks.version === version ? nearbyTicks : null;
+  const earlier = $('jumpEarlier');
+  const later = $('jumpLater');
+  earlier.classList.toggle('hidden', !found || found.before === null);
+  later.classList.toggle('hidden', !found || found.after === null);
+  box.classList.toggle('hidden', !found || (found.before === null && found.after === null));
+  if (found) {
+    if (found.before !== null) earlier.textContent = `◀ Play at tick ${found.before}`;
+    if (found.after !== null) later.textContent = `Play at tick ${found.after} ▶`;
+  }
+  renderJumpMarks(found);
+}
+
+/** The two ticks at which the selected card can be played, marked on the timeline rail. */
+function renderJumpMarks(found) {
+  const container = $('timelineMarks');
+  if (!container) return;
+  for (const mark of container.querySelectorAll('.jump-mark')) mark.remove();
+  if (!found || !state) return;
+  const duration = state.durationTicks || 300;
+  for (const [tick, side] of [
+    [found.before, 'earlier'],
+    [found.after, 'later'],
+  ]) {
+    if (tick === null) continue;
+    const mark = makeEl('i', `jump-mark ${side}`);
+    mark.style.left = `${(tick / duration) * 100}%`;
+    mark.title = `The selected card can be played at tick ${tick}`;
+    container.append(mark);
+  }
+}
+
+/**
+ * Play the selected card at a tick where it can be played. The view scrubs
+ * to that tick and the card is placed there. Afterwards the card is selected
+ * again if it is still usable, so it can be read or played again; if it was
+ * consumed by the play, the view returns to live play mode with nothing selected.
+ */
+async function playAtNearby(tick) {
+  if (!state || busy || !selectedCard || !Number.isInteger(tick)) return;
+  const cardId = selectedCard;
+  scrubToPosition(tick, 'now', true);
+  // Let an advance already in flight finish, so the exact status and the
+  // placement are judged on the same timeline as what the player sees.
+  for (let attempt = 0; attempt < 20 && advanceInFlight; attempt++) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  if (!state || busy || selectedCard !== cardId || state.over) return;
+  if (currentPlayTick() !== tick) return;
+  await refreshPlayability(tick);
+  if (!state || busy || selectedCard !== cardId || state.over) return;
+  if (currentPlayTick() !== tick) return;
+  const card = state.hand.find((candidate) => candidate.id === cardId);
+  const status = cardStatus(card);
+  if (!status.playable) {
+    setStatus(notPlayableMessage(status, tick));
+    updateHand();
+    return;
+  }
+  busy = true;
+  battleEpoch++;
+  updateButtons();
+  setStatus('Playing…');
+  let failed = false;
+  try {
+    // resume is false: after the placement the view is ours to put back on tick N.
+    const result = await battleHandle.dispatch('place', { cardId, tick, resume: false });
+    if (result && result.error) {
+      failed = true;
+      setStatus(result.error);
+      playabilityCache.delete(playabilityKeyFor(currentPlayTick()));
+      playability = new Map();
+      playabilityLoaded = false;
+      playabilityKey = '';
+      playabilityToken++;
+      await refreshPlayability(currentPlayTick());
+    }
+  } catch (error) {
+    failed = true;
+    setStatus(`Play failed: ${error}`);
+  } finally {
+    busy = false;
+    updateButtons();
+  }
+  if (failed || !state || state.over) return;
+  const after = state.hand.find((candidate) => candidate.id === cardId);
+  // Consumed: used up by the play (a one-duel card), so return to play mode.
+  const consumed = !after || !after.usable;
+  if (!consumed) {
+    await reselectPlayedCard(cardId, tick);
+    return;
+  }
+  // Back to play mode: nothing selected, live playback from the present.
+  selectedCard = null;
+  selectedCardVersion++;
+  selectedCard = null;
+  resumeAfterSelect = false;
+  nearbyTicks = null;
+  nearbyToken++;
+  battlePlaying = true;
+  scrubbed = false;
+  resetViewToNow();
+  updateHand();
+  renderNearby();
+  updateButtons();
+}
+
+/**
+ * Select the card that was just played at a tick, with the view paused there,
+ * so a card that was not consumed stays chosen for a further play.
+ */
+async function reselectPlayedCard(cardId, tick) {
+  if (!state || state.over) return;
+  const card = state.hand.find((candidate) => candidate.id === cardId);
+  if (!card || !card.usable) return;
+  selectedCard = cardId;
+  selectedCardVersion++;
+  resumeAfterSelect = true;
+  battlePlaying = false;
+  advanceClock = 0;
+  scrubToPosition(tick, 'now', true);
+  updateHand();
+  updateProspective();
+  await refreshPlayability(tick);
+  if (!state || selectedCard !== cardId || state.over) return;
+  const current = state.hand.find((candidate) => candidate.id === cardId) ?? card;
+  const here = cardStatus(current);
+  setStatus(here.playable ? '' : notPlayableMessage(here, tick));
+  if (!here.playable && !here.checking && current.usable) void loadNearbyTicks(cardId);
+  else {
+    nearbyTicks = null;
+    nearbyToken++;
+  }
+  updateHand();
+  renderNearby();
+  updateButtons();
 }
 
 function buildBattleMarks() {
   if (!state) return;
   const container = $('timelineMarks');
   container.innerHTML = '';
+  // The rebuild drops the jump marks; they are drawn again at the end.
+  queueMicrotask(() => renderNearby());
   const duration = state.durationTicks || 300;
   const playerSide = state.playerSide ?? 0;
   const foeSide = 1 - playerSide;
@@ -1064,23 +1430,11 @@ function updatePlayhead() {
   battleMarks.playhead.style.left = `${(clamp(playPos, 0, last) / last) * 100}%`;
 }
 
-/** Move the viewed tick. `refreshMode` chooses when card playability is rechecked. */
-function scrubToPosition(pos, refreshMode = 'now', clearMessage = true, ease = false) {
+/** Move the viewed tick to an exact tick. Used for info and jump-play pauses, never manual scrubbing. */
+function scrubToPosition(pos, refreshMode = 'now', clearMessage = true) {
   if (!frames || !state || frames.length === 0) return;
   const last = frames.length - 1;
   const next = clamp(Number(pos) || 0, 0, last);
-  if (ease) {
-    // Set where the playhead is headed; the frame loop carries it there smoothly.
-    scrubTarget = next;
-    scrubbed = true;
-    battlePlaying = false;
-    advanceClock = 0;
-    rewindUntil = performance.now() + 280;
-    if (clearMessage) setStatus('');
-    updateButtons();
-    return;
-  }
-  scrubTarget = null;
   const floor = clamp(Math.floor(next), 0, last);
   playPos = next;
   scrubTick = floor;
@@ -1096,12 +1450,12 @@ function scrubToPosition(pos, refreshMode = 'now', clearMessage = true, ease = f
   updateProspective();
   updatePlayhead();
   updateButtons();
+  // The tick under the playhead has changed, so where the selected card can be played has too.
+  if (selectedCard) refreshNearby();
   if (refreshMode === 'now') {
     clearScrubRefresh();
     void refreshPlayability(scrubTick);
   } else if (refreshMode === 'delay') {
-    // Coalesce rapid orbit scrubbing; the exact status is fetched once the
-    // playhead settles on a tick, while in-between ticks stay marked checking.
     invalidatePlayability(scrubTick);
     clearScrubRefresh();
     scrubRefreshTimer = setTimeout(() => {
@@ -1112,17 +1466,14 @@ function scrubToPosition(pos, refreshMode = 'now', clearMessage = true, ease = f
   }
 }
 
-/** While paused, turning the view clockwise moves forward and counterclockwise rewinds. */
+/** Turning the board by hand only turns the camera; it no longer scrubs the timeline. */
 function handleBattleOrbit(yawDelta) {
   if (activeView !== 'battle' || !state || !frames || frames.length === 0) return;
-  if (battlePlaying || busy) return;
-  if (!yawDelta) return;
-  const last = frames.length - 1;
-  const clockwise = -yawDelta;
-  const next = clamp(playPos + clockwise * ROTATE_SCRUB_TICKS_PER_RADIAN, 0, last);
-  if (next === playPos) return;
-  inspectedSeq = null;
-  scrubToPosition(next, 'delay', true, true);
+  if (autoCamera) {
+    autoCamera = false;
+    updateButtons();
+  }
+  void yawDelta;
 }
 
 /** Draw the timeline under its marks: a neon rail, the ticks and where "now" is. */
@@ -1191,12 +1542,8 @@ function updateBattleHud() {
   const shownFighters = cached ? shown.fighters.map((fighter, index) => ({ ...fighter, ...cached.fighters[index] })) : shown.fighters;
   $('clock').textContent = String(frame ? frame.tick : state.now);
   $('nowTick').textContent = String(state.now);
-  $('timelineWrap').querySelector('.timecore')?.classList.toggle('stopped', !battlePlaying);
   fighterCard($('fighter0'), 0, shownFighters[0], cached ? cached.fighters[0] : null);
   fighterCard($('fighter1'), 1, shownFighters[1], cached ? cached.fighters[1] : null);
-  const timeline = $('timeline');
-  timeline.max = String(Math.max(0, frames ? frames.length - 1 : state.durationTicks));
-  if (!scrubbingTimeline) timeline.value = String(scrubTick);
   $('placeTick').textContent = String(scrubTick);
   drawTimeline();
   renderThreats();
@@ -1374,6 +1721,8 @@ function emitFrameFx(index, backwards = false) {
   }
   const points = battleBoard.fighterPoints ?? [];
   const world = (side) => (points[side] ? { x: points[side].x, y: points[side].y, z: points[side].z } : null);
+  // Each effect that resolves draws the replay camera toward where it landed.
+  if (autoCamera) for (const event of frame.resolved ?? []) reviewCam.focusOn(...effectSpot(frame, event));
   for (const event of frame.resolved ?? []) {
     const target = () => battleBoard.fighterAnchor(event.target);
     const owner = () => battleBoard.fighterAnchor(event.owner);
@@ -1472,9 +1821,12 @@ function maybeAnnounce() {
 
 async function afterStateChange(newState, resume = false) {
   battleEpoch++;
+  resetPlayableOffers();
   state = newState;
   fx.resetTracking('b:hp:');
   fxFloor = -1;
+  inspectedSeq = null;
+  threatsKey = '';
   selectedCard = null;
   selectedCardVersion++;
   pendingSelection = null;
@@ -1503,6 +1855,7 @@ async function afterStateChange(newState, resume = false) {
   updatePlayhead();
   setStatus('');
   updateButtons();
+  requestPlayableOffers();
   if (state && state.over) maybeShowBattleComplete();
 }
 
@@ -1512,12 +1865,14 @@ async function applyRealtimeState(newState, epoch) {
   state = newState;
   const timelineChanged = state.timelineVersion !== oldVersion;
   if (timelineChanged) {
+    resetPlayableOffers();
     await refreshBattleFrames();
     if (epoch !== battleEpoch) return;
     buildBattleMarks();
     const floor = clamp(Math.floor(playPos), 0, frames ? frames.length - 1 : state.now);
     applyBattleTerrainTo(floor);
     lastHudFloor = floor;
+    if (selectedCard) refreshNearby();
   }
   if (state.over || state.phase !== 'live') scrubbed = false;
   updateHand();
@@ -1534,6 +1889,7 @@ async function applyRealtimeState(newState, epoch) {
   }
   if (timelineChanged) updateHand();
   updateButtons();
+  requestPlayableOffers();
   if (state && state.over) maybeShowBattleComplete();
 }
 
@@ -1653,6 +2009,8 @@ async function playSelectedCard() {
   } finally {
     busy = false;
     updateButtons();
+    // The timeline may have changed, so where the selected card can be played is looked at again.
+    if (selectedCard) refreshNearby();
   }
 }
 
@@ -1675,18 +2033,6 @@ async function playCardByGesture(card) {
   // this tick; an unplayable card stays a preview and never sends place().
   await playSelectedCard();
 }
-
-$('timeline').addEventListener('pointerdown', () => {
-  scrubbingTimeline = true;
-});
-window.addEventListener('pointerup', () => {
-  scrubbingTimeline = false;
-});
-$('timeline').addEventListener('input', (event) => {
-  if (!frames || !state) return;
-  inspectedSeq = null;
-  scrubToPosition(Number(event.target.value), 'delay', true, true);
-});
 
 /**
  * Hand the battle to the bot, which plays both sides from the current timeline
@@ -1736,9 +2082,9 @@ async function handOverToBot(reason = '') {
 
 /**
  * A duel cannot wait on one player. Every battle has this long, measured in
- * real time from its first tick, and the clock keeps running while it is
- * paused, scrubbed, in check or stopped. When it runs out the bot finishes the
- * battle for the player.
+ * real time from its first tick, and the clock keeps running while a card is
+ * selected, a threat is inspected, or the battle is in check or stopped. When
+ * it runs out the bot finishes the battle for the player.
  *
  * NETCODE SEAM, battle clock: the host owns this clock for both fighters. A
  * fighter whose time runs out is handed to the bot by the host, in the same
@@ -1787,37 +2133,10 @@ function enforceBattleTimeLimit() {
 
 $('handover').addEventListener('click', () => void handOverToBot());
 
-$('playToggle').addEventListener('click', () => {
-  if (busy || !state) return;
-  clearPendingCardTaps();
-  clearScrubRefresh();
-  if (selectedCard) {
-    selectedCard = null;
-    selectedCardVersion++;
-    pendingSelection = null;
-    resumeAfterSelect = false;
-  }
-  if (battlePlaying) {
-    battlePlaying = false;
-    advanceClock = 0;
-    clearScrubRefresh();
-    void refreshPlayability(currentPlayTick());
-    updateButtons();
-    return;
-  }
-  // In check or after the battle, playback loops across the interesting stretch, so it starts at its beginning.
-  if (state.over || (Array.isArray(state.inCheck) && state.inCheck.some(Boolean))) startLoopFromRange();
-  else {
-    battlePlaying = true;
-    scrubTarget = null;
-    resetViewToNow();
-  }
-  updateButtons();
-});
-
 $('battleCompleteReview').addEventListener('click', () => startReviewLoop());
 $('battleCompleteContinue').addEventListener('click', () => {
   if (battleInMatch) void returnToMatchFromDuel();
+  else if (tutorialId) returnToTutorials();
   else returnToBattleSelect();
 });
 $('battleCompleteToggle').addEventListener('click', () => {
@@ -2315,7 +2634,6 @@ function renderMatchRivals() {
   if (!container || !matchState) return;
   const players = matchState.players ?? [];
   const human = players.find((player) => player.isYou);
-  const lowestRival = Math.min(...players.filter((player) => !player.eliminated && !player.isYou).map((player) => player.towerLevel), 99);
   const live = new Set(players.map((player) => player.id));
   for (const [id, node] of [...rivalNodes.entries()]) {
     if (!live.has(id)) {
@@ -2349,11 +2667,22 @@ function renderMatchRivals() {
     pipEls.forEach((pip, index) => pip.classList.toggle('lost', index >= Math.max(0, player.lives)));
     node.querySelector('.rival-money').textContent = `$${player.money}`;
     node.querySelector('.rival-bench').textContent = `${player.benchLoad}/${player.benchSlots} bench`;
-    // The stakes are readable before any duel: when a loss would cost a life.
+    // The stakes are readable before any duel: the life damage a loss could cost,
+    // including the vertical distance to the rival who beats this player.
     const risk = node.querySelector('.rival-risk');
-    const atRisk = player.isYou && !player.eliminated && !matchState.ended && (player.bottomLossCostsLife || player.towerLevel > lowestRival);
+    const rules = matchState.lifeRules ?? {};
+    let worstLoss = 0;
+    if (player.bottomLossCostsLife) worstLoss += Number(rules.bottomLossLifeOverHalfBench) || 0;
+    const verticalPerLevel = Number(rules.verticalLifeDamagePerLevel) || 0;
+    for (const rival of players) {
+      if (rival.id === player.id || rival.eliminated) continue;
+      let loss = Math.floor(Math.abs(rival.towerLevel - player.towerLevel) * verticalPerLevel);
+      if (player.towerLevel > rival.towerLevel) loss += Number(rules.upsetLossLife) || 0;
+      worstLoss = Math.max(worstLoss, loss);
+    }
+    const atRisk = player.isYou && !player.eliminated && !matchState.ended && worstLoss > 0;
     risk.classList.toggle('hidden', !atRisk);
-    if (atRisk) risk.textContent = player.bottomLossCostsLife ? 'A LOSS COSTS A LIFE' : 'A LOSS BELOW COSTS A LIFE';
+    if (atRisk) risk.textContent = worstLoss === 1 ? 'A LOSS COSTS A LIFE' : `A LOSS COSTS UP TO ${worstLoss} LIVES`;
     node.title = `${player.characterName}, ${player.characterTitle}. Tower level ${player.towerLevel}, ${player.towerProgress} of ${player.nextAscendCost} paid. ${player.lives} lives.`;
     const marker = () => towerView.markers().get(player.id) ?? null;
     fx.track(`m:${matchId}:p${player.id}:lives`, player.lives, marker, { gain: T.good, loss: T.bad, gainColor: T.good, lossColor: T.bad, glitch: true, size: 20, format: (n) => `LIFE ${n}`, cooldown: 0 });
@@ -2920,6 +3249,7 @@ async function startTowerMatch() {
 
 $('modeDuel').addEventListener('click', () => setMenuMode('duel'));
 $('modeMatch').addEventListener('click', () => setMenuMode('tower'));
+$('modeTutorial').addEventListener('click', () => setMenuMode('tutorial'));
 
 // Either side of the human's duels can be left to the bot.
 $('matchAutoDefend').addEventListener('change', () => {
@@ -3066,18 +3396,162 @@ function pickName(pick) {
   return `${colourName(pick.color)} archetype`;
 }
 
-function setMenuMode(mode) {
+function setMenuMode(mode, scrollTo) {
   menuMode = mode;
-  for (const [id, name] of [['modeDuel', 'duel'], ['modeMatch', 'tower']]) {
+  // A new tab starts at the top, with its navigation and first cards in view.
+  const scroller = $('menu');
+  if (scroller && typeof scroller.scrollTo === 'function') scroller.scrollTo({ top: 0 });
+  for (const [id, name] of [['modeDuel', 'duel'], ['modeMatch', 'tower'], ['modeTutorial', 'tutorial']]) {
     $(id).classList.toggle('on', name === mode);
     $(id).setAttribute('aria-selected', String(name === mode));
   }
+  // The tutorial tab replaces the choices with its cards.
+  const tutorial = mode === 'tutorial';
+  document.querySelector('#menu .pick').classList.toggle('hidden', tutorial);
+  $('identityRow').classList.toggle('hidden', tutorial);
+  $('roster').classList.toggle('hidden', tutorial);
+  $('start').classList.toggle('hidden', tutorial);
+  $('tutorialList').classList.toggle('hidden', !tutorial);
   $('pickVs').classList.toggle('hidden', mode !== 'duel');
   $('slotFoe').classList.toggle('hidden', mode !== 'duel');
   $('rivalStep').classList.toggle('hidden', mode !== 'tower');
   $('start').textContent = mode === 'duel' ? 'Begin duel' : 'Enter the Tower';
   if (mode !== 'duel' && pickedSlot === 'foe') pickedSlot = 'you';
+  if (tutorial) renderTutorials(scrollTo);
   renderMenu();
+}
+
+/* ------------------------------------------------------------- tutorials --- */
+
+/** Tutorials this player has beaten, by fighter, kept in the browser. */
+const TUTORIAL_KEY = 'synthesis.tutorials';
+/**
+ * Whether a named fighter is locked in duels and Tower matches until that
+ * fighter's tutorial has been beaten. Colour archetypes and the uncoloured
+ * fighter are never locked.
+ */
+const TUTORIAL_LOCK = true;
+
+function clearedTutorials() {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(TUTORIAL_KEY) ?? '{}');
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch (error) {
+    return {};
+  }
+}
+
+function tutorialCleared(id) {
+  return clearedTutorials()[id] === true;
+}
+
+/** A named fighter whose tutorial has not been beaten yet, if the fighter is locked. */
+function lockedNamed(pick) {
+  return TUTORIAL_LOCK && pick.kind === 'named' && !tutorialCleared(pick.id);
+}
+
+/** One large card in the tutorial tab. `head` is its heading and `body` its text. */
+function tutorialCard(extraClass, head, body) {
+  const card = makeEl('article', `tut-card frame ${extraClass}`);
+  const heading = makeEl('h3', 'tut-head', head);
+  const text = makeEl('p', 'tut-body');
+  text.textContent = body;
+  card.append(heading, text);
+  return card;
+}
+
+/**
+ * The tutorial tab: how a battle works, a card for every named fighter with
+ * the check-puzzle battle that teaches it, and the colour wheel.
+ */
+/** Start the check-puzzle tutorial for one named fighter. */
+async function startTutorialBattle(characterId) {
+  if (busy) return;
+  busy = true;
+  menuMessage('');
+  try {
+    const result = await engine.newTutorial({ character: characterId });
+    if (result.error) {
+      menuMessage(result.error);
+      return;
+    }
+    matchId = null;
+    matchState = null;
+    matchStatusMessage = '';
+    activeDuelBattleId = null;
+    battleInMatch = false;
+    lockedCards = new Set();
+    unlockedCards = new Set();
+    fx.clear();
+    fx.resetTracking();
+    await enterBattleSession(result.session, result.state, false);
+  } catch (error) {
+    menuMessage(`Could not start tutorial: ${error}`);
+  } finally {
+    busy = false;
+    updateButtons();
+  }
+}
+
+function renderTutorials(scrollTo) {
+  const list = $('tutorialList');
+  list.innerHTML = '';
+  list.append(
+    tutorialCard(
+      'tut-basics',
+      'How a battle works',
+      'A battle runs on one clock that never waits, eight ticks a second. Cards are not played at once: each is placed on the timeline ahead of the tick it resolves on, so the opponent sees it coming. Energy and Mass pay for cards; Soul and Chromatic Mass are scarce and come from cards. Movement is automatic, so a fight is decided by what you place and when. A card that will bring your fighter down puts you in check: saving options pop up on the left, and you answer it or lose. Tap a card to read it and pause; tap it again to resume. Swipe a card up, double-tap it, or tap a quick-play option to play it.',
+    ),
+  );
+  for (const character of CHARACTERS) {
+    const cleared = tutorialCleared(character.id);
+    const def = TUTORIAL_BY_ID.get(character.id);
+    const card = makeEl('article', `tut-card frame tut-fighter ${cleared ? 'is-cleared' : ''}`);
+    card.dataset.id = character.id;
+    const crystal = makeEl('canvas');
+    paintCrystal(crystal, character.primary, character.secondary ?? null, 54);
+    const who = makeEl('div', 'tut-who');
+    const name = makeEl('h3', 'tut-head', character.name);
+    const title = makeEl('p', 'tut-title', `${character.title} · ${[character.primary, character.secondary].filter(Boolean).map(colourName).join(' and ')}`);
+    const body = makeEl('p', 'tut-body', character.playStyle ?? 'A fighter of the Tower.');
+    who.append(name, title, body);
+    if (def) who.append(makeEl('p', 'tut-lesson', `Tutorial puzzle · ${def.lesson}`));
+    const side = makeEl('div', 'tut-side');
+    const status = makeEl(
+      'p',
+      'tut-status',
+      cleared
+        ? 'Tutorial beaten'
+        : TUTORIAL_LOCK
+          ? 'Locked in duels and the Tower until beaten'
+          : def
+            ? 'Puzzle ready'
+            : 'Not yet beaten',
+    );
+    const button = makeEl('button', 'btn tut-go', cleared ? 'Replay tutorial' : 'Tutorial battle');
+    button.type = 'button';
+    button.disabled = !def;
+    if (def) {
+      button.title = `Check puzzle: ${def.lesson}`;
+      button.addEventListener('click', () => void startTutorialBattle(character.id));
+    } else {
+      button.title = 'Coming: a battle that starts in check and can only be won with this fighter\'s own mechanics.';
+    }
+    side.append(status, button);
+    card.append(crystal, who, side);
+    list.append(card);
+  }
+  list.append(
+    tutorialCard(
+      'tut-wheel',
+      'The colour wheel',
+      'Each colour stands for one way of fighting, and each beats the next around the wheel: Red, the Mass Driver, beats Yellow, the Spatial Acrobat; Yellow beats Blue, the Temporal Architect; Blue beats Purple, the Paradox Weaver; Purple beats Green, the Void Hunter; Green beats Orange, the Reality Breaker; and Orange beats Red. A hybrid fighter keeps both of its colours and is placed by its primary one. The wheel is not applied inside a battle: it is measured, and a duel between linked colours is meant to lean toward the linked side.',
+    ),
+  );
+  if (scrollTo) {
+    const target = [...list.children].find((child) => child.dataset.id === scrollTo);
+    target?.scrollIntoView({ block: 'center' });
+  }
 }
 
 function renderSlot(id, pick, role) {
@@ -3109,7 +3583,11 @@ function renderMenu() {
     const on = kind === 'random' ? active.kind === 'random' : active.kind === 'archetype' && active.color === kind;
     orb.classList.toggle('on', on);
   }
-  for (const tile of $('roster').children) tile.classList.toggle('on', active.kind === 'named' && active.id === tile.dataset.id);
+  for (const tile of $('roster').children) {
+    tile.classList.toggle('on', active.kind === 'named' && active.id === tile.dataset.id);
+    // Locked fighters show it, so the lock is never a surprise.
+    tile.classList.toggle('is-locked', lockedNamed({ kind: 'named', id: tile.dataset.id }));
+  }
 }
 
 function buildMenu() {
@@ -3159,6 +3637,12 @@ function buildMenu() {
     }
     tile.append(canvas, name, title, ids);
     tile.addEventListener('click', () => {
+      // A named fighter whose tutorial has not been beaten cannot be picked.
+      if (lockedNamed({ kind: 'named', id: character.id })) {
+        menuMessage(`${character.name} is locked until ${character.name}'s tutorial is beaten. It is in the Tutorial tab.`);
+        setMenuMode('tutorial', character.id);
+        return;
+      }
       picks[pickedSlot] = { kind: 'named', id: character.id };
       renderMenu();
     });
@@ -3206,6 +3690,8 @@ function setMenuOpen(open) {
 let towerHintShown = false;
 
 function show(view) {
+  // Coming to the start screen from another view starts a fresh, random battle.
+  if (view === 'title' && activeView !== 'title') resetTitleBattle();
   activeView = view;
   document.body.dataset.view = view;
   backdrop.setView(view);
@@ -3216,8 +3702,11 @@ function show(view) {
   overlayLotId = null;
   overlayUnitId = null;
   hideInfoTip();
-  for (const name of ['menu', 'battle', 'match']) $(name).classList.toggle('hidden', name !== view);
+  for (const name of ['title', 'menu', 'battle', 'match']) $(name).classList.toggle('hidden', name !== view);
   if (view !== 'battle') clearPendingCardTaps();
+  // Only the start screen and a duel put an arena in the world scene.
+  if (view !== 'title' && view !== 'battle' && backdrop.world) backdrop.world.setArena(null);
+  if (view === 'battle') requestPlayableOffers();
   if (view === 'match') {
     towerView.resize();
     renderMatch();
@@ -3243,7 +3732,7 @@ $('navHelp').addEventListener('click', () => {
   $('help').classList.remove('hidden');
 });
 $('navMenu').addEventListener('click', () => {
-  show('menu');
+  show('title');
 });
 if (typeof document.addEventListener === 'function') {
   document.addEventListener('pointerdown', (event) => {
@@ -3290,6 +3779,165 @@ function cardTipOpen() {
 
 $('resetBattleView').addEventListener('click', () => battleBoard.resetView());
 battleBoard.onOrbit = (yawDelta) => handleBattleOrbit(yawDelta);
+$('jumpEarlier').addEventListener('click', () => {
+  if (nearbyTicks && nearbyTicks.before !== null) void playAtNearby(nearbyTicks.before);
+});
+$('jumpLater').addEventListener('click', () => {
+  if (nearbyTicks && nearbyTicks.after !== null) void playAtNearby(nearbyTicks.after);
+});
+$('autoCamera').addEventListener('click', () => {
+  autoCamera = !autoCamera;
+  if (autoCamera) {
+    // Start from wherever the board is looking now, so the camera eases into following the fight.
+    reviewCam.x = 50 + battleBoard.camera.panX;
+    reviewCam.z = 50 + battleBoard.camera.panZ;
+    reviewCam.zoom = battleBoard.camera.zoom;
+    reviewCam.yaw = battleBoard.camera.yaw;
+  }
+  updateButtons();
+});
+
+/** Where an effect landed in a frame, in the battle's sixteenths of a unit: on its target, or on its caster. */
+function effectSpot(frame, event) {
+  const fighter = frame.fighters?.[event.target ?? event.owner];
+  return fighter ? [fighter.x, fighter.z] : [Number.NaN, Number.NaN];
+}
+
+/**
+ * Start the next battle for the start screen: two different named fighters,
+ * drawn at random, on a random seed, so the fight is different every time.
+ * Both computer players play it out at once, and its frames are then shown
+ * at the pace of a real battle, smoothly, looping once over the check or
+ * checkmate at its end before the next pair begins.
+ */
+async function titleNextBattle() {
+  if (titleFight.busy) return;
+  const epoch = titleFight.epoch;
+  titleFight.busy = true;
+  try {
+    const pool = TITLE_FIGHTERS.filter((id) => id.length > 0);
+    let a = '';
+    let b = '';
+    for (let attempt = 0; attempt < 12; attempt++) {
+      const i = Math.floor(Math.random() * pool.length);
+      const j = (i + 1 + Math.floor(Math.random() * (pool.length - 1))) % pool.length;
+      a = pool[i];
+      b = pool[j];
+      if (`${a}|${b}` !== titleFight.lastPair) break;
+    }
+    titleFight.lastPair = `${a}|${b}`;
+    const seed = Math.floor(Math.random() * 1_000_000);
+    const created = await engine.newBattle({ character: a, opponentCharacter: b, seed, spectate: true });
+    if (epoch !== titleFight.epoch) return;
+    if (created.error || !created.session) {
+      titleFight.session = null;
+      titleFight.frames = null;
+      return;
+    }
+    const id = String(created.session);
+    const finished = await engine.spectateFinish(id);
+    if (epoch !== titleFight.epoch) return;
+    if (finished.error || !finished.state) {
+      titleFight.frames = null;
+      return;
+    }
+    const shown = await engine.frames(id);
+    if (epoch !== titleFight.epoch) return;
+    if (shown.error || !Array.isArray(shown.frames) || shown.frames.length === 0) {
+      titleFight.frames = null;
+      return;
+    }
+    titleFight.session = id;
+    titleFight.state = finished.state;
+    titleFight.frames = shown.frames;
+    // The arena as it begins; the cards played change it during the replay.
+    if (created.state.terrain) {
+      titleFight.baseTops = Int16Array.from(created.state.terrain.tops);
+      titleBoard.setTerrain(created.state.terrain);
+      titleBoard.resetTerrain(titleFight.baseTops);
+    }
+    titleFight.range = loopRangeFor(finished.state, shown.frames);
+    titleFight.loopsLeft = 1;
+    titleFight.playPos = 0;
+    titleFight.terrainIndex = -1;
+    titleFight.lastFloor = -1;
+    titleFight.placedMap = null;
+  } finally {
+    if (epoch === titleFight.epoch) titleFight.busy = false;
+  }
+}
+
+/** Forget the title battle on show, so the next visit starts a fresh one. */
+function resetTitleBattle() {
+  titleFight.epoch += 1;
+  titleFight.session = null;
+  titleFight.state = null;
+  titleFight.frames = null;
+  titleFight.range = null;
+  titleFight.loopsLeft = 0;
+  titleFight.playPos = 0;
+  titleFight.terrainIndex = -1;
+  titleFight.lastFloor = -1;
+  titleFight.placedMap = null;
+  titleFight.busy = false;
+}
+
+/** Draw the title battle at a playhead position, smoothly between two frames. */
+function titleShow(alpha) {
+  const frames = titleFight.frames;
+  if (!frames || frames.length === 0 || !titleFight.state) return;
+  const last = frames.length - 1;
+  const index = clamp(Math.floor(titleFight.playPos), 0, last);
+  const nextFrame = index < last ? frames[index + 1] : null;
+  // The arena as the cards have left it by this tick. Moving forward applies
+  // the new differences; jumping back (a loop) replays them from the start.
+  if (titleFight.baseTops) {
+    if (index < titleFight.terrainIndex || titleFight.terrainIndex < 0) {
+      titleBoard.resetTerrain(titleFight.baseTops);
+      for (let t = 0; t <= index; t++) if (frames[t].terrainDiff) titleBoard.applyTerrainDiff(frames[t].terrainDiff);
+    } else {
+      for (let t = titleFight.terrainIndex + 1; t <= index; t++) if (frames[t].terrainDiff) titleBoard.applyTerrainDiff(frames[t].terrainDiff);
+    }
+    titleFight.terrainIndex = index;
+  }
+  titleBoard.setScene({
+    colors: titleFight.state.colors,
+    names: titleFight.state.names,
+    frame: frames[index],
+    nextFrame,
+    alpha,
+    playerSide: 0,
+    bursts: collectBursts(frames, index, alpha),
+    range: null,
+    placed: titlePlaced(),
+  });
+}
+
+/** The cards placed in the title battle, by sequence number, so cards in flight can report their line. */
+function titlePlaced() {
+  const map = titleFight.placedMap;
+  if (map) return map;
+  const built = new Map();
+  for (const card of titleFight.state?.placed ?? []) built.set(card.seq, card);
+  titleFight.placedMap = built;
+  return built;
+}
+
+/** The title battle changed by one frame: its terrain, the camera's lean toward what resolved, and the overlay. */
+function titleAdvance(dt) {
+  const frames = titleFight.frames;
+  if (!frames || frames.length === 0) return;
+  const last = frames.length - 1;
+  const floor = clamp(Math.floor(titleFight.playPos), 0, last);
+  if (floor !== titleFight.lastFloor) {
+    titleFight.lastFloor = floor;
+    const frame = frames[floor];
+    for (const event of frame?.resolved ?? []) titleCam.focusOn(...effectSpot(frame, event));
+  }
+  const alpha = clamp(titleFight.playPos - Math.floor(titleFight.playPos), 0, 1);
+  titleCam.update(dt, frames[floor]);
+  titleShow(alpha);
+}
 
 /* ------------------------------------------------------ reading the fight --- */
 
@@ -3336,6 +3984,7 @@ async function openingAt(floor) {
     return;
   }
   if (epoch !== battleEpoch || !quick || quick.error || !state || !battlePlaying || selectedCard) return;
+  if (state.over || state.phase !== 'live' || isPlayerInCheck()) return;
   const allowed = new Set(Object.entries(quick.cards ?? {}).filter(([, info]) => info && info.playable).map(([id]) => id));
   const before = quickPlayableByTick.get(floor - 1);
   for (const tick of [...quickPlayableByTick.keys()]) if (tick < floor - 2) quickPlayableByTick.delete(tick);
@@ -3359,6 +4008,240 @@ async function openingAt(floor) {
   openingTotal = Math.max(openingTotal, duration);
   openUntil = Math.max(openUntil, now + duration);
   for (const id of newly) openingCards.add(id);
+}
+
+function isPlayerInCheck() {
+  return Boolean(state && Array.isArray(state.inCheck) && state.inCheck[state.playerSide]);
+}
+
+/** Key of the battle state the exhaustive quick-play options describe. */
+function playableOffersKeyForState() {
+  if (!session || !state) return '';
+  return `${state.timelineVersion ?? 0}|${state.now}|${state.phase}|${isPlayerInCheck() ? 1 : 0}|${state.over ? 1 : 0}|${state.playerSide}`;
+}
+
+/** Drop the displayed quick-play options, e.g. because the timeline or battle changed. */
+function resetPlayableOffers() {
+  playableOffers = [];
+  playableOffersFresh = new Map();
+  playableOffersResolved = '';
+  playableOffersLoading = false;
+  reactiveKey = '';
+  renderReactive();
+}
+
+/**
+ * Ask the host for every playable option for the current battle state. The
+ * host's enumerator knows which ticks can be played exactly, so every button
+ * shown here places without failing: it includes current-play options from the
+ * first tick, options that become available as time passes, and every saving
+ * card while a check or the revision phase has stopped time.
+ */
+function requestPlayableOffers() {
+  if (!session || !state || activeView !== 'battle') return;
+  if (state.over) {
+    const key = playableOffersKeyForState();
+    playableOffers = [];
+    playableOffersFresh = new Map();
+    playableOffersResolved = key;
+    playableOffersLoading = false;
+    reactiveKey = '';
+    renderReactive();
+    return;
+  }
+  if (playableOffersRunning) {
+    playableOffersPending = true;
+    return;
+  }
+  const key = playableOffersKeyForState();
+  if (key === playableOffersResolved) {
+    renderReactive();
+    return;
+  }
+  void fetchPlayableOffers();
+}
+
+async function fetchPlayableOffers() {
+  if (playableOffersRunning) return;
+  playableOffersRunning = true;
+  playableOffersPending = false;
+  try {
+    for (let guard = 0; guard < 100000; guard++) {
+      if (!session || !state || activeView !== 'battle' || state.over) break;
+      const key = playableOffersKeyForState();
+      if (key === playableOffersResolved) break;
+      const epoch = battleEpoch;
+      const sessionId = session;
+      playableOffersLoading = true;
+      reactiveKey = '';
+      renderReactive();
+      let result;
+      try {
+        result = await engine.liveOptions(sessionId);
+      } catch (error) {
+        if (epoch === battleEpoch && sessionId === session) setStatus(`Could not read playable options: ${error}`);
+        break;
+      }
+      if (epoch !== battleEpoch || sessionId !== session || !state) break;
+      if (!result || result.error) {
+        if (result && result.error) setStatus(result.error);
+        break;
+      }
+      const matches =
+        result.timelineVersion === state.timelineVersion &&
+        result.now === state.now &&
+        result.phase === state.phase &&
+        Boolean(result.inCheck) === isPlayerInCheck() &&
+        Boolean(result.over) === Boolean(state.over);
+      if (!matches) {
+        // A newer battle state slipped in while the host answered; the state
+        // change's own request will fetch options for it.
+        break;
+      }
+      const now = performance.now();
+      const previousKeys = new Set(playableOffers.map((offer) => `${offer.cardId}:${offer.tick}`));
+      const fresh = new Map();
+      const offers = [];
+      const raw = Array.isArray(result.options) ? result.options : [];
+      for (const item of raw) {
+        if (!item || typeof item !== 'object') continue;
+        const cardId = String(item.cardId);
+        const tick = Number(item.tick);
+        if (!Number.isInteger(tick)) continue;
+        const card = state.hand.find((candidate) => candidate.id === cardId);
+        if (!card) continue;
+        const id = `${cardId}:${tick}`;
+        const freshUntil = previousKeys.has(id) ? (playableOffersFresh.get(id) ?? 0) : now + 900;
+        if (freshUntil > now) fresh.set(id, freshUntil);
+        offers.push({ cardId, name: card.name, tick, version: result.timelineVersion });
+      }
+      playableOffers = offers;
+      playableOffersFresh = fresh;
+      const complete = result.complete !== false;
+      playableOffersResolved = complete ? key : '';
+      playableOffersLoading = !complete;
+      reactiveKey = '';
+      renderReactive(now);
+      if (complete) break;
+      // A long check or revision scan is split into budgeted host steps. Let
+      // other actions (such as picking an option already found) run between them.
+      await new Promise((resolve) => window.setTimeout(resolve, 8));
+      if (epoch !== battleEpoch || sessionId !== session || !state || activeView !== 'battle' || state.over) break;
+    }
+  } finally {
+    playableOffersLoading = false;
+    playableOffersRunning = false;
+    reactiveKey = '';
+    renderReactive();
+    if (playableOffersPending) {
+      playableOffersPending = false;
+      window.setTimeout(() => requestPlayableOffers(), 0);
+    }
+  }
+}
+
+/** Let the fresh-flash on newly appeared options finish, then redraw. */
+function updateReactive(now) {
+  let expired = false;
+  for (const [id, until] of playableOffersFresh) {
+    if (until <= now) {
+      playableOffersFresh.delete(id);
+      expired = true;
+    }
+  }
+  if (expired) reactiveKey = '';
+  renderReactive(now);
+}
+
+function renderReactive(now = performance.now()) {
+  const box = $('reactivePlay');
+  if (!box) return;
+  const inCheck = isPlayerInCheck();
+  const revision = Boolean(state && state.phase === 'revision' && !state.over);
+  const finding = playableOffersLoading && (inCheck || revision);
+  const visible = Boolean(
+    activeView === 'battle' &&
+      state &&
+      !state.over &&
+      !selectedCard &&
+      (playableOffers.length > 0 || finding),
+  );
+  const offersKey = playableOffers
+    .map((offer) => `${offer.cardId}:${offer.tick}:${(playableOffersFresh.get(`${offer.cardId}:${offer.tick}`) ?? 0) > now ? 1 : 0}`)
+    .join(',');
+  const key = `${visible ? 1 : 0}|${inCheck ? 1 : 0}|${revision ? 1 : 0}|${finding ? 1 : 0}|${busy ? 1 : 0}|${offersKey}`;
+  if (key === reactiveKey) return;
+  reactiveKey = key;
+  box.classList.toggle('hidden', !visible);
+  box.classList.toggle('in-check', visible && inCheck);
+  box.innerHTML = '';
+  if (!visible) return;
+  if (inCheck) box.append(makeEl('span', 'reactive-title', 'CHECK · play a saving card'));
+  else if (revision) box.append(makeEl('span', 'reactive-title', 'TIME STOPPED · revise the battle'));
+  if (finding) {
+    const note =
+      playableOffers.length === 0
+        ? inCheck
+          ? 'Finding ways out of check…'
+          : 'Reading playable options…'
+        : 'Checking for more options…';
+    box.append(makeEl('span', 'reactive-loading', note));
+  }
+  for (const offer of playableOffers) {
+    const id = `${offer.cardId}:${offer.tick}`;
+    const fresh = (playableOffersFresh.get(id) ?? 0) > now;
+    const button = makeEl(
+      'button',
+      `jump-btn reactive-btn${fresh ? ' is-fresh' : ''}${inCheck ? ' is-answer' : ''}`,
+      `▶ Play ${offer.name} · tick ${offer.tick}`,
+    );
+    button.type = 'button';
+    button.disabled = Boolean(busy);
+    button.title = inCheck
+      ? `Answer the check with ${offer.name} at tick ${offer.tick}`
+      : `Play ${offer.name} at tick ${offer.tick}, without pausing the battle`;
+    button.addEventListener('click', () => void playReactively(offer));
+    box.append(button);
+  }
+}
+
+/**
+ * Play a quick-play option while the battle keeps running. The option was
+ * enumerated for an exact tick of this timeline; the play is rechecked against
+ * that same state before it is sent, and if the timeline moved on since, the
+ * options are refreshed instead of sending a doomed placement.
+ */
+async function playReactively(offer) {
+  if (!state || state.over || busy || selectedCard) return;
+  if (!playableOffers.some((item) => item.cardId === offer.cardId && item.tick === offer.tick && item.version === offer.version)) return;
+  busy = true;
+  updateButtons();
+  try {
+    // Let an advance already in flight finish, so the placement is judged on the latest timeline.
+    for (let attempt = 0; attempt < 40 && advanceInFlight; attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    if (!state || state.over || selectedCard) return;
+    if (offer.version !== state.timelineVersion || !playableOffers.some((item) => item.cardId === offer.cardId && item.tick === offer.tick)) {
+      setStatus('The timeline changed; playable options refreshed.');
+      requestPlayableOffers();
+      return;
+    }
+    battleEpoch++;
+    const result = await battleHandle.dispatch('place', { cardId: offer.cardId, tick: offer.tick, resume: true });
+    if (result && result.error) {
+      setStatus(`${offer.name} could not be played at tick ${offer.tick}: ${result.error}`);
+      resetPlayableOffers();
+      requestPlayableOffers();
+    } else {
+      setStatus(`${offer.name} played at tick ${offer.tick}.`, 'good');
+    }
+  } catch (error) {
+    setStatus(`Play failed: ${error}`);
+  } finally {
+    busy = false;
+    updateButtons();
+  }
 }
 
 /** The bar that shows how much of the opening is left, and the cards it is for. */
@@ -3441,15 +4324,36 @@ function decorateMarks(upcoming) {
 function inspectCard(seq) {
   const card = (state?.placed ?? []).find((candidate) => candidate.seq === seq);
   if (!card || !frames) return;
+  // Tapping the inspected card again returns to live playback (or the review loop).
+  if (inspectedSeq === seq && battlePlaying === false) {
+    inspectedSeq = null;
+    threatsKey = '';
+    clearScrubRefresh();
+    setStatus('');
+    if (state.over) {
+      scrubbed = false;
+      battlePlaying = true;
+      updateButtons();
+    } else {
+      battlePlaying = true;
+      resetViewToNow();
+      updateButtons();
+    }
+    return;
+  }
   inspectedSeq = seq;
   clearPendingCardTaps();
   clearScrubRefresh();
   if (selectedCard) cancelSelection(false);
   threatsKey = '';
+  if (!state.over) resumeAfterSelect = true;
   scrubToPosition(Math.min(card.tick, frames.length - 1), 'delay', true);
   const standing = cardStanding(card);
   const aim = card.target === card.owner ? '' : ` on ${isYou(card.target) ? 'you' : state.names[card.target]}`;
-  setStatus(`${state.names[card.owner]}: ${card.name}, tick ${card.tick}${aim}: ${standing.text}.`, standing.tone === 'hits' && !isYou(card.owner) ? 'bad' : '');
+  setStatus(
+    `${state.names[card.owner]}: ${card.name}, tick ${card.tick}${aim}: ${standing.text}. Tap it again to return to live play.`,
+    standing.tone === 'hits' && !isYou(card.owner) ? 'bad' : '',
+  );
 }
 
 /** Start looping playback at the first tick of the stretch worth watching. */
@@ -3458,8 +4362,9 @@ function startLoopFromRange() {
   const range = battleLoopRange();
   clearScrubRefresh();
   clearPendingCardTaps();
+  inspectedSeq = null;
+  threatsKey = '';
   battlePlaying = true;
-  scrubTarget = null;
   scrubbed = false;
   advanceClock = 0;
   rewindUntil = 0;
@@ -3485,6 +4390,8 @@ function startReviewLoop() {
 
 /** Leave a finished battle for the fighter-select screen. */
 function returnToBattleSelect() {
+  cancelMatchDuelReturn();
+  tutorialId = null;
   hideBattleCompletion();
   battleInMatch = false;
   activeDuelBattleId = null;
@@ -3495,7 +4402,8 @@ function returnToBattleSelect() {
   frames = null;
   baseTops = null;
   stepResources = null;
-  scrubTarget = null;
+  resetPlayableOffers();
+  inspectedSeq = null;
   selectedCard = null;
   selectedCardVersion++;
   pendingSelection = null;
@@ -3512,21 +4420,39 @@ function returnToBattleSelect() {
   renderMenu();
 }
 
+/** Leave a tutorial puzzle for the Tutorial tab, on the character's card. */
+function returnToTutorials() {
+  const characterId = tutorialId;
+  tutorialId = null;
+  const hand = $('hand');
+  if (hand) hand.innerHTML = '';
+  returnToBattleSelect();
+  setMenuMode('tutorial', characterId);
+}
+
 /* ----------------------------------------------------------- main loop --- */
 
 /** When a check or checkmate is on the board, loop only across the played cards. */
 function battleLoopRange() {
-  const last = frames ? frames.length - 1 : 0;
-  if (!state) return { start: 0, end: last };
-  const checkmate = state.over && state.reason === 'checkmate';
-  const checked =
-    checkmate || (Array.isArray(state.inCheck) && state.inCheck.some(Boolean));
+  return loopRangeFor(state, frames);
+}
+
+/**
+ * The stretch of a battle worth looping: the played cards up to a few ticks
+ * past the check or checkmate that decides it. Used by a review loop and by
+ * the battle on the start screen.
+ */
+function loopRangeFor(theState, theFrames) {
+  const last = theFrames ? theFrames.length - 1 : 0;
+  if (!theState) return { start: 0, end: last };
+  const checkmate = theState.over && theState.reason === 'checkmate';
+  const checked = checkmate || (Array.isArray(theState.inCheck) && theState.inCheck.some(Boolean));
   if (!checked) return { start: 0, end: last };
 
   let start = 0;
   let end = last;
-  if (Array.isArray(state.timeline)) {
-    const played = state.timeline.filter((entry) => entry.cardId !== null);
+  if (Array.isArray(theState.timeline)) {
+    const played = theState.timeline.filter((entry) => entry.cardId !== null);
     if (played.length > 0) {
       let first = last;
       let lastPlayed = 0;
@@ -3547,7 +4473,7 @@ function battleLoopRange() {
     // The last step at which both fighters are still standing.
     let living = last;
     while (living > 0) {
-      const fighters = frames && frames[living] ? frames[living].fighters : null;
+      const fighters = theFrames && theFrames[living] ? theFrames[living].fighters : null;
       if (!Array.isArray(fighters) || fighters.length === 0) break;
       if (fighters.every((fighter) => !fighter.dead && (fighter.health === undefined || fighter.health > 0))) break;
       living -= 1;
@@ -3586,18 +4512,69 @@ function syncScreenCss() {
   }
 }
 
+/**
+ * The board whose arena is on show in the world scene: the start screen's
+ * battle, or the player's own duel. Behind the fighter select and the match
+ * there is no arena, only the Tower and its clouds.
+ */
+function fieldBoardNow() {
+  if (activeView === 'title') return titleBoard;
+  if (activeView === 'battle' && state && frames && frames.length > 0) return battleBoard;
+  return null;
+}
+
+/**
+ * Keep the world scene in step with the view: the arena of the board on show
+ * is joined to the Tower in one 3D scene, and taken out when no duel is on
+ * show. Returns the board that is on the field, or null.
+ */
+function syncWorldScene() {
+  const world = backdrop.world;
+  if (!world) return null;
+  const board = fieldBoardNow();
+  if (!board) {
+    world.setArena(null);
+    return null;
+  }
+  board.syncMesh();
+  world.setArena(board.vertexData ?? null);
+  return board;
+}
+
 function tickLoop(now) {
   const dt = Math.min(0.1, Math.max(0, (now - lastRaf) / 1000));
   lastRaf = now;
   fx.rewind = now < rewindUntil ? 1 : 0;
   fx.update(dt);
-  // In a duel the sky is seen from the battle board's own camera, so the Tower
-  // and its clouds stay where they are in the world when the board is turned.
-  backdrop.render(
-    now / 1000,
-    { time: now / 1000, glitch: fx.glitch, chroma: fx.chroma, flash: 0, rewind: fx.rewind },
-    activeView === 'battle' && state ? battleCamera(battleBoard) : null,
-  );
+  // The start screen: two computer players' battle plays at the pace of a
+  // real one, smoothly between frames, and loops once over its deciding
+  // check or checkmate before the next pair begins.
+  if (activeView === 'title') {
+    if (!titleFight.frames) {
+      if (!titleFight.busy) void titleNextBattle();
+    } else {
+      const last = titleFight.frames.length - 1;
+      const range = titleFight.range ?? { start: 0, end: last };
+      titleFight.playPos += dt * PLAY_TICKS_PER_SECOND;
+      if (titleFight.playPos >= Math.min(last, range.end)) {
+        if (titleFight.loopsLeft > 0) {
+          titleFight.loopsLeft -= 1;
+          titleFight.playPos = range.start;
+        } else {
+          // This battle has played out and looped on its ending; the next one is drawn and played out.
+          titleFight.frames = null;
+          titleFight.session = null;
+          titleFight.terrainIndex = -1;
+          void titleNextBattle();
+        }
+      }
+      if (titleFight.frames) titleAdvance(dt);
+    }
+  }
+  // During a review the replay camera follows the fight when it is switched on.
+  if (autoCamera && activeView === 'battle' && state && state.over && frames && frames.length > 0) {
+    reviewCam.update(dt, frames[Math.max(0, Math.min(frames.length - 1, Math.floor(playPos)))]);
+  }
   if (activeView === 'battle' && state && frames && frames.length > 0) {
     const inCheck = Array.isArray(state.inCheck) && state.inCheck.some(Boolean);
     const livePlaying = battlePlaying && !selectedCard && state.phase === 'live' && !state.over && !inCheck;
@@ -3611,26 +4588,7 @@ function tickLoop(now) {
     } else {
       advanceClock = 0;
     }
-    if (scrubTarget !== null) {
-      // Scrubbing glides: the playhead eases to where it was put, and the ticks
-      // it passes on the way show what happened in them.
-      const gap = scrubTarget - playPos;
-      playPos += gap * Math.min(1, dt * 14);
-      // Arrive exactly on the tick that was asked for, rather than a hair short of it.
-      if (Math.abs(scrubTarget - playPos) < 0.02) {
-        playPos = scrubTarget;
-        scrubTarget = null;
-      }
-      const passed = clamp(Math.floor(playPos), 0, frames.length - 1);
-      if (passed !== lastHudFloor) {
-        scrubTick = passed;
-        applyBattleTerrainTo(passed);
-        lastHudFloor = passed;
-        updateBattleHud();
-        updateProspective();
-      }
-    }
-    const looping = battlePlaying && !selectedCard && scrubTarget === null;
+    const looping = battlePlaying && !selectedCard;
     if (looping) {
       const range = battleLoopRange();
       const upper = Math.min(frames.length - 1, range.end);
@@ -3652,13 +4610,10 @@ function tickLoop(now) {
       }
     }
     updateOpening(now);
+    updateReactive(now);
     const floor = clamp(Math.floor(playPos), 0, frames.length - 1);
     if (floor !== fxFloor) {
-      // Gliding across many ticks calls out only some of them, so the screen is not buried.
-      if (scrubTarget === null || now - lastGlideFx >= 45) {
-        lastGlideFx = now;
-        emitFrameFx(floor, floor < fxFloor);
-      }
+      emitFrameFx(floor, floor < fxFloor);
       fxFloor = floor;
       maybeAnnounce();
     }
@@ -3684,9 +4639,42 @@ function tickLoop(now) {
       void hostTick();
     }
   }
+  // The world scene: the Tower, with the arena of the duel on show joined to
+  // it in the same pass. On the start screen and in a duel it is seen through
+  // that duel's own camera, so the Tower keeps its place in the world when the
+  // board is turned; behind the fighter select and the match it is the Tower alone.
+  const fieldBoard = syncWorldScene();
+  backdrop.setArenaOnShow(fieldBoard !== null);
+  backdrop.render(
+    now / 1000,
+    { time: now / 1000, glitch: fx.glitch, chroma: fx.chroma, flash: 0, rewind: fx.rewind },
+    fieldBoard ? battleCamera(fieldBoard) : activeView === 'match' && matchState && towerView.worldCamera ? towerView.worldCamera : null,
+  );
+  // The start screen's board draws its fighters and effects over the world scene.
+  if (activeView === 'title' && titleFight.frames && titleFight.frames.length > 0) {
+    titleBoard.render({ time: now / 1000, glitch: 0, chroma: 0, flash: 0, rewind: 0, shiftX: 0, shiftY: 0, dt, rewind: fx.rewind });
+  }
   syncScreenCss();
   fx.draw();
   requestAnimationFrame(tickLoop);
 }
 
+// The start screen: any key, or a tap anywhere, opens the fighter-select screen.
+window.addEventListener('keydown', (event) => {
+  if (activeView !== 'title' || event.repeat) return;
+  if (['Shift', 'Control', 'Alt', 'Meta', 'CapsLock', 'Tab'].includes(event.key)) return;
+  event.preventDefault();
+  show('menu');
+});
+window.addEventListener(
+  'pointerdown',
+  (event) => {
+    if (activeView !== 'title') return;
+    event.preventDefault();
+    show('menu');
+  },
+  true,
+);
+
+show('title');
 requestAnimationFrame(tickLoop);

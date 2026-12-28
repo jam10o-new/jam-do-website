@@ -1,4 +1,4 @@
-import { UNIT, combatDistance, entryPlacements, hasSightOf, effectiveRange, energyCostOf, eyeOf, isTowerAction, isPlayableTick, levelOf, requirementsMet, successRoll, visionWarped, barrenBlocksCard, rollPermille, runTimeline, } from './sim.js';
+import { UNIT, combatDistance, entryPlacements, entryTimeline, hasSightOf, effectiveRange, energyCostOf, eyeOf, isTowerAction, isPlayableTick, levelOf, requirementsMet, successRoll, visionWarped, barrenBlocksCard, rollPermille, runTimeline, } from './sim.js';
 import { arenaTerrain } from './entry.js';
 function stepFighter(fighter, tick) {
     return {
@@ -105,7 +105,7 @@ export class Battle {
     #lastTrial = null;
     constructor(setup, cards, options = {}) {
         this.setup = setup;
-        this.ctx = { cards, setup, terrain: setup.terrain ?? arenaTerrain(setup.environment, entryPlacements(setup, cards)) };
+        this.ctx = { cards, setup, terrain: setup.terrain ?? arenaTerrain(setup.environment, setup.arenaSeed ?? 1, entryPlacements(setup, cards)) };
         this.#maxRevisions = options.maxRevisions ?? 200;
         // `auto` lets a computer player answer any check. `full` also checks
         // every tick of the timeline, which a handed-over fighter uses. `unique`
@@ -124,7 +124,21 @@ export class Battle {
         // Strict lead: prerequisites hold throughout the lead and one action at a
         // time. Tests of other rules can turn it off.
         this.#strictLead = options.strictLead ?? true;
-        this.#sim = runTimeline(this.ctx, []);
+        if (options.loaded !== undefined) {
+            this.timeline.push(...options.loaded.timeline.map((placed) => ({ ...placed })));
+            this.#seq = Math.max(1, ...this.timeline.map((placed) => placed.seq + 1));
+            const limit = this.setup.durationTicks;
+            this.now = Math.max(0, Math.min(limit, Math.floor(options.loaded.now)));
+            this.phase = options.loaded.phase ?? (this.now >= limit ? 'revision' : 'live');
+            this.turn = options.loaded.turn ?? 0;
+            this.#sim = runTimeline(this.ctx, this.timeline);
+        }
+        else {
+            // Cards that resolve as their fighter enters open the timeline, before
+            // anything a player places.
+            this.timeline.push(...entryTimeline(this.ctx));
+            this.#sim = runTimeline(this.ctx, []);
+        }
     }
     get over() {
         return this.reason !== null;
@@ -306,9 +320,9 @@ export class Battle {
         if (!this.setup.fighters[side]?.loadout.includes(cardId))
             return 'the fighter does not carry this card';
         // A card can be locked until it reaches a level. That is one of its costs.
-        // An entry card has already resolved before the first tick.
+        // A card that resolves on entry is already on the timeline, before anything placed.
         if (spec.kind === 'entry')
-            return 'an entry card reshapes the arena before the battle starts; it is never placed';
+            return 'this card resolves as its fighter enters, before anything can be placed; it is never placed';
         if (spec.lockedUntilLevel !== undefined && levelOf(this.ctx, side, cardId) < spec.lockedUntilLevel) {
             return `this card unlocks at level ${spec.lockedUntilLevel}`;
         }
@@ -528,8 +542,8 @@ export class Battle {
         else if (burns[0] !== burns[1])
             this.winner = burns[0] < burns[1] ? 0 : 1;
     }
-    #insert(side, cardId, tick, burn) {
-        this.timeline.push({ seq: this.#seq++, owner: side, cardId, tick, placedAt: this.now, burn });
+    #insert(side, cardId, tick, burn, answer) {
+        this.timeline.push({ seq: this.#seq++, owner: side, cardId, tick, placedAt: this.now, burn, ...(answer === undefined ? {} : { answer }) });
         this.#sim = runTimeline(this.ctx, this.timeline);
         this.#lastTrial = null;
     }
@@ -569,7 +583,7 @@ export class Battle {
             if (mode === 'unique' && answers.length > 1)
                 return;
             const answer = answers[0];
-            this.#insert(victim, answer.cardId, answer.tick, null);
+            this.#insert(victim, answer.cardId, answer.tick, null, 'check');
             this.revisions[victim] += 1;
             if (this.phase === 'revision')
                 this.turn = victim === 0 ? 1 : 0;
@@ -601,7 +615,7 @@ export class Battle {
             const latest = Math.min(this.setup.durationTicks - 1, this.now + 12);
             for (let tick = open.tick; tick <= latest; tick++) {
                 if (this.canPlace(side, art, tick, true) === null) {
-                    this.#insert(side, art, tick, null);
+                    this.#insert(side, art, tick, null, 'paradox');
                     this.revisions[side] += 1;
                     return true;
                 }
@@ -609,12 +623,12 @@ export class Battle {
             // There is no tick where the art can be used, so range of motion is burned instead:
             // by the art's own rule where it has one, and otherwise by the character's.
             const own = this.ctx.cards.get(art)?.burn;
-            this.#insert(side, null, open.tick, own ?? DEFAULT_BURN[this.setup.fighters[side]?.characterId ?? ''] ?? null);
+            this.#insert(side, null, open.tick, own ?? DEFAULT_BURN[this.setup.fighters[side]?.characterId ?? ''] ?? null, 'paradox');
             this.revisions[side] += 1;
             return true;
         }
         // No paradox art at all: the character's own rule says how range of motion is burned.
-        this.#insert(side, null, open.tick, DEFAULT_BURN[this.setup.fighters[side]?.characterId ?? ''] ?? null);
+        this.#insert(side, null, open.tick, DEFAULT_BURN[this.setup.fighters[side]?.characterId ?? ''] ?? null, 'paradox');
         this.revisions[side] += 1;
         return true;
     }
@@ -715,7 +729,7 @@ export class Battle {
                 return false;
             if (!this.#wouldSurvive(victim, cardId, tick))
                 return false;
-            this.#insert(victim, cardId, tick, null);
+            this.#insert(victim, cardId, tick, null, 'check');
             this.revisions[victim] += 1;
             if (this.phase === 'revision')
                 this.turn = victim === 0 ? 1 : 0;
@@ -755,7 +769,7 @@ export class Battle {
             let tick = this.nextPlayable(victim, this.now);
             for (let tries = 0; tick >= 0 && tick < this.setup.durationTicks && tries < 12; tries++) {
                 if (this.canPlace(victim, cardId, tick, true) === null) {
-                    this.#insert(victim, cardId, tick, null);
+                    this.#insert(victim, cardId, tick, null, 'free-check');
                     this.#freeCheckUsed[victim] = true;
                     return true;
                 }

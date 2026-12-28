@@ -40,11 +40,20 @@ export class Backdrop {
     }));
     this.sun = this.makeSun();
     this.camera = null;
+    this.arenaOnShow = false;
   }
 
   setView(name) {
     if (this.view === name) return;
     this.view = name;
+  }
+
+  /**
+   * Whether a duel's arena is on show in the world scene. While one is, a
+   * cloud is only drawn in front of it when it truly is nearer than the arena.
+   */
+  setArenaOnShow(on) {
+    this.arenaOnShow = on === true;
   }
 
   /** The striped sun, drawn once at a fixed size and scaled to the camera's lens. */
@@ -177,13 +186,15 @@ export class Backdrop {
     const unit = h / 2 / tanV;
     const project = (x, y, z) => (this.world ? this.world.project(x, y, z) : null);
     const sunX = sunVisible ? sunAt.x : null;
-    this.clouds.render(ctx, project, cam.eye, t, 'far', unit, w, h, sunX);
+    // The arena, when one is on show, sits at the origin of the world.
+    const arena = this.arenaOnShow ? Math.hypot(cam.eye[0], cam.eye[1], cam.eye[2]) : null;
+    this.clouds.render(ctx, project, cam.eye, t, 'far', unit, w, h, sunX, arena);
     if (this.nearCtx) {
       const nctx = this.nearCtx;
       nctx.setTransform(1, 0, 0, 1, 0, 0);
       nctx.clearRect(0, 0, this.near.width, this.near.height);
       nctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      this.clouds.render(nctx, project, cam.eye, t, 'near', unit, w, h, sunX);
+      this.clouds.render(nctx, project, cam.eye, t, 'near', unit, w, h, sunX, arena);
     }
   }
 

@@ -329,9 +329,26 @@ export class GLStage {
     return true;
   }
 
-  draw(count) {
+  /** Draw `count` vertices of the uploaded mesh, starting `start` vertices in. */
+  draw(start, count) {
     const gl = this.gl;
-    if (count > 0) gl.drawArrays(gl.TRIANGLES, 0, count);
+    const from = count === undefined ? 0 : start;
+    const amount = count === undefined ? start : count;
+    if (amount > 0) gl.drawArrays(gl.TRIANGLES, from, amount);
+  }
+
+  /** Forget the depth of everything drawn so far but keep its picture, so the next draw is depth-tested against nothing. */
+  clearDepth() {
+    const gl = this.gl;
+    if (!gl) return;
+    gl.clear(gl.DEPTH_BUFFER_BIT);
+  }
+
+  /** Point the scene at another projection without touching what is drawn. */
+  setViewProj(matrix) {
+    const gl = this.gl;
+    if (!gl) return;
+    gl.uniformMatrix4fv(this.uViewProj, false, matrix);
   }
 
   /** Finish a frame by sending the off-screen scene through the glitch shader. */
